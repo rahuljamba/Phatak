@@ -52,73 +52,9 @@ ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "admin123").strip()
 
 
 # ============================================================================
-# Database Management (SQLite)
+# Database Engine (PostgreSQL with Clustered Indexes & SQLite Fallback)
 # ============================================================================
-
-@contextmanager
-def get_db():
-    """Provides a transactional SQLite database connection."""
-    conn = sqlite3.connect(str(DB_PATH), timeout=10.0)
-    conn.row_factory = sqlite3.Row
-    try:
-        yield conn
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-
-
-def init_db() -> None:
-    """Initializes tables for users and OTP requests."""
-    with get_db() as conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                mobile TEXT UNIQUE NOT NULL,
-                created_at TEXT NOT NULL,
-                last_login_at TEXT NOT NULL,
-                current_session_id TEXT,
-                district TEXT,
-                city TEXT,
-                state TEXT DEFAULT 'Punjab',
-                ip_address TEXT
-            );
-        """)
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_users_mobile ON users(mobile);")
-
-        # Safely migrate existing databases if columns are missing
-        for col_name, col_type in [
-            ("current_session_id", "TEXT"),
-            ("district", "TEXT"),
-            ("city", "TEXT"),
-            ("state", "TEXT DEFAULT 'Punjab'"),
-            ("ip_address", "TEXT"),
-        ]:
-            try:
-                conn.execute(f"ALTER TABLE users ADD COLUMN {col_name} {col_type};")
-            except sqlite3.OperationalError:
-                pass  # column already exists
-
-        # Clean up any dummy seeded users to ensure database contains ONLY real user accounts
-        conn.execute("DELETE FROM users WHERE mobile LIKE '+9198765100%';")
-
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS otp_requests (
-                mobile TEXT PRIMARY KEY,
-                otp_hash TEXT NOT NULL,
-                salt TEXT NOT NULL,
-                attempts INTEGER NOT NULL DEFAULT 0,
-                expires_at REAL NOT NULL,
-                created_at REAL NOT NULL
-            );
-        """)
-    logger.info(f"Initialized SQLite database at {DB_PATH}")
-
-
-# Auto-initialize DB on import
-init_db()
+from db import get_db, init_db, DB_PATH, DB_ENGINE, DATABASE_URL
 
 
 # ============================================================================

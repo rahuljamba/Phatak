@@ -73,8 +73,8 @@ class PostgresCursorWrapper:
         pg_query = query.replace("?", "%s")
         trimmed = pg_query.strip()
 
-        # Handle lastrowid emulation for INSERT statements
-        if trimmed.upper().startswith("INSERT INTO") and "RETURNING" not in trimmed.upper():
+        # Handle lastrowid emulation only for INSERT INTO users (which has an id column)
+        if re.match(r"^INSERT\s+INTO\s+users\b", trimmed, re.IGNORECASE) and "RETURNING" not in trimmed.upper():
             clean_q = trimmed.rstrip(";")
             pg_query = f"{clean_q} RETURNING id;"
             if params:

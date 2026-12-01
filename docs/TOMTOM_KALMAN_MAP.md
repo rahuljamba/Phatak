@@ -2,7 +2,7 @@
 
 ## 1. Architecture Overview
 
-The `/admin` **Live Railway Map View** (also directly accessible at `/admin/map` or `/admin#map`) combines:
+The `/admin` **Crossing Map** section (accessible directly inside the `/admin` left sidebar navigation) combines:
 - **TomTom Maps API (Server-Side Proxied)**: Raster base maps (`basic/night` and `basic/main`) and Nearby Landmarks POI search, proxied via FastAPI so `TOMTOM_API_KEY` is never exposed in client-side code.
 - **OSM Punjab Railway Topology**: 1,005 railway track polylines, 339 stations, and 1,851 crossings loaded from `data/PunjabRailwayTracks.json` and `data/PunjabRailwayCrossings.json`.
 - **Platform-Independent Telemetry Engine (`static/js/railway/`)**: Pure ES modules with zero DOM dependencies so the exact Kalman math, track snapping, and train-state schemas can be reused directly or ported 1:1 to `SwiftUIMobileApp`.
@@ -22,7 +22,7 @@ Configure the following environment variables on Render / local `.env`:
 
 ### Admin Map Backend Endpoints
 
-- `GET /admin` and `GET /admin/map`: Serves the Admin Control Panel & Live Railway Map UI.
+- `GET /admin`: Serves the unified Admin Control Panel (Registered Users + Left Sidebar **Crossing Map** view).
 - `GET /apis/admin/map/config`: Returns server TomTom status (`ok`, `missing_key`, `invalid_key`), available Punjab cities, poll interval, and Kalman parameters.
 - `GET /apis/admin/map/tomtom-health`: Actively probes TomTom Map Display API to verify API key validity.
 - `GET /apis/admin/map/tiles/{style}/{z}/{x}/{y}.png`: Authenticated TomTom raster tile proxy (`style` = `night` or `main`), cached in memory.

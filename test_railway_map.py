@@ -21,14 +21,17 @@ def _get_admin_token() -> str:
 
 
 def test_admin_map_routes_and_auth():
-    # /admin and /admin/map should return HTML
+    # /admin should return unified HTML with Left Sidebar + Crossing Map section
     r1 = client.get("/admin")
     assert r1.status_code == 200
     assert "tomtomRailwayMap" in r1.text
+    assert "Crossing Map" in r1.text
+    assert "adminSidebar" in r1.text
+    assert "adminMapController.js" in r1.text
 
+    # Separate /admin/map page should not exist
     r2 = client.get("/admin/map")
-    assert r2.status_code == 200
-    assert "adminMapController.js" in r2.text
+    assert r2.status_code == 404
 
     # Unauthenticated API requests must be rejected
     r_unauth = client.get("/apis/admin/map/config")

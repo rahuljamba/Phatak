@@ -245,9 +245,8 @@ async def get_dashboard():
 
 
 @app.get("/admin", summary="Admin Management Portal", tags=["Admin Portal"])
-@app.get("/admin/map", summary="Admin Live Railway Map View", tags=["Admin Portal"])
 async def get_admin():
-    """Serves the Admin Portal displaying registered users, location analytics, and Live Railway Map View."""
+    """Serves the unified Admin Portal with Registered Users and Crossing Map sections."""
     if STATIC_ADMIN.exists():
         return FileResponse(str(STATIC_ADMIN), media_type="text/html")
     return JSONResponse(

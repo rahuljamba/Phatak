@@ -21,8 +21,9 @@ STATIC_INDEX = STATIC_DIR / "index.html"
 STATIC_DASHBOARD = STATIC_DIR / "dashboard.html"
 STATIC_ADMIN = STATIC_DIR / "admin.html"
 
-# Import authentication and admin routers
+# Import authentication, admin, and live railway map routers
 from auth import router as auth_router, admin_router
+from railway_map import router as railway_map_router, admin_map_websocket_handler
 
 app = FastAPI(
     title="Phatak Punjab Backend",
@@ -41,9 +42,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Mount authentication & admin routers
+# Mount authentication, admin & live map routers
 app.include_router(auth_router)
 app.include_router(admin_router)
+app.include_router(railway_map_router)
 
 # Mount static files directory if it exists
 if STATIC_DIR.exists():
@@ -243,8 +245,9 @@ async def get_dashboard():
 
 
 @app.get("/admin", summary="Admin Management Portal", tags=["Admin Portal"])
+@app.get("/admin/map", summary="Admin Live Railway Map View", tags=["Admin Portal"])
 async def get_admin():
-    """Serves the Admin Portal displaying registered users and location pie chart."""
+    """Serves the Admin Portal displaying registered users, location analytics, and Live Railway Map View."""
     if STATIC_ADMIN.exists():
         return FileResponse(str(STATIC_ADMIN), media_type="text/html")
     return JSONResponse(
@@ -547,3 +550,9 @@ async def websocket_phatak(websocket: WebSocket):
     except Exception as e:
         logger.error(f"WebSocket error: {e}")
         manager.disconnect(websocket)
+
+
+@app.websocket("/ws/admin/map")
+async def websocket_admin_map(websocket: WebSocket):
+    """Authenticated Admin Live Railway Map WebSocket Stream."""
+    await admin_map_websocket_handler(websocket)

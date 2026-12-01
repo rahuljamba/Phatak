@@ -1,0 +1,1030 @@
+"""
+Phatak Punjab Live Railway Map Backend Service
+Provides:
+- Server-side TomTom Maps Tile & Landmark Proxy (keeps TOMTOM_API_KEY out of frontend)
+- Punjab City Railway Topology (Stations, OSM Tracks, Level Crossings, Landmarks)
+- Live Train Telemetry Feed (External API / Track-Following Simulated GPS with realistic noise)
+- Crowd Level Telemetry Provider (Green / Yellow / Red / Gray states)
+- Authenticated Admin REST APIs + Real-Time WebSocket Stream (/ws/admin/map)
+"""
+
+import asyncio
+import json
+import logging
+import math
+import os
+import time
+from collections import OrderedDict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import httpx
+from fastapi import APIRouter, Header, HTTPException, Query, WebSocket, WebSocketDisconnect, status
+from fastapi.responses import JSONResponse, Response
+
+from auth import decode_access_token
+
+logger = logging.getLogger("phatak_railway_map")
+
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = BASE_DIR / "data"
+TRACKS_PATH = DATA_DIR / "PunjabRailwayTracks.json"
+CROSSINGS_PATH = DATA_DIR / "PunjabRailwayCrossings.json"
+
+# Environment-driven configuration (NEVER hardcode secrets in frontend code)
+TOMTOM_API_KEY = os.environ.get("TOMTOM_API_KEY", "").strip()
+TRAIN_POLL_INTERVAL_SECONDS = max(2, int(os.environ.get("TRAIN_POLL_INTERVAL_SECONDS", "5")))
+CROWD_API_URL = os.environ.get("CROWD_API_URL", "").strip()
+LIVE_TRAIN_API_URL = os.environ.get("LIVE_TRAIN_API_URL", "").strip()
+
+TOMTOM_TILE_BASE = "https://api.tomtom.com/map/1/tile/basic"
+TOMTOM_NEARBY_BASE = "https://api.tomtom.com/search/2/nearbySearch/.json"
+
+router = APIRouter(prefix="/apis/admin/map", tags=["Admin Live Railway Map"])
+
+# Runtime caches
+_tile_cache: "OrderedDict[str, Tuple[float, bytes]]" = OrderedDict()
+_TILE_CACHE_MAX = 300
+_TILE_CACHE_TTL_SEC = 1800
+
+_landmark_cache: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
+_LANDMARK_CACHE_TTL_SEC = 1800
+
+_tomtom_runtime_status: Dict[str, Any] = {
+    "status": "ok" if TOMTOM_API_KEY else "missing_key",
+    "message": (
+        "TomTom API key configured on server."
+        if TOMTOM_API_KEY
+        else "TOMTOM_API_KEY environment variable is not set. Map tiles will use fallback mode until configured."
+    ),
+    "last_checked": None,
+}
+
+# Popular Punjab Rail Hubs to display at the top of the city selector
+FEATURED_CITIES = [
+    "Ludhiana",
+    "Amritsar",
+    "Jalandhar",
+    "Bathinda",
+    "Patiala",
+    "Firozpur",
+    "Pathankot",
+    "Dhariwal",
+    "Mohali",
+    "Sirhind",
+    "Dhuri",
+    "Moga",
+    "Abohar",
+    "Phagwara",
+    "Batala",
+    "Rajpura",
+]
+
+# Real Punjab express/passenger trains mapped to corridors
+PUNJAB_CORRIDOR_TRAINS = [
+    {
+        "train_number": "12013",
+        "train_name": "New Delhi - Amritsar Shatabdi Express",
+        "train_type": "Shatabdi",
+        "base_speed_kmh": 88.0,
+        "route_status": "On Time",
+        "corridor_hint": "LDH-ASR",
+    },
+    {
+        "train_number": "14712",
+        "train_name": "Shri Ganganagar - Haridwar Intercity",
+        "train_type": "Intercity",
+        "base_speed_kmh": 64.0,
+        "route_status": "On Time",
+        "corridor_hint": "BTI-PTA",
+    },
+    {
+        "train_number": "12421",
+        "train_name": "Hazur Sahib Nanded - Amritsar SF Express",
+        "train_type": "Superfast",
+        "base_speed_kmh": 76.0,
+        "route_status": "Delayed (8m)",
+        "corridor_hint": "DUI-LDH",
+    },
+    {
+        "train_number": "18101",
+        "train_name": "Tatanagar - Jammu Tawi Muri Express",
+        "train_type": "Express",
+        "base_speed_kmh": 62.0,
+        "route_status": "On Time",
+        "corridor_hint": "PTK-JUC",
+    },
+]
+
+
+# ============================================================================
+# Geospatial Helpers
+# ============================================================================
+
+def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    r = 6371.0
+    d_lat = math.radians(lat2 - lat1)
+    d_lon = math.radians(lon2 - lon1)
+    a = (
+        math.sin(d_lat / 2) ** 2
+        + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(d_lon / 2) ** 2
+    )
+    return 2 * r * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+
+
+def bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    if abs(lat1 - lat2) < 1e-8 and abs(lon1 - lon2) < 1e-8:
+        return 0.0
+    p1 = math.radians(lat1)
+    p2 = math.radians(lat2)
+    dl = math.radians(lon2 - lon1)
+    y = math.sin(dl) * math.cos(p2)
+    x = math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl)
+    return (math.degrees(math.atan2(y, x)) + 360.0) % 360.0
+
+
+# ============================================================================
+# Railway Dataset Loader & Indexer
+# ============================================================================
+
+class RailwayTopologyStore:
+    """Loads Punjab OSM tracks, stations, and crossings once at startup."""
+
+    def __init__(self) -> None:
+        self.tracks: List[Dict[str, Any]] = []
+        self.crossings: List[Dict[str, Any]] = []
+        self.stations: List[Dict[str, Any]] = []
+        self.city_centers: Dict[str, Tuple[float, float]] = {}
+        self.available_cities: List[str] = []
+        self.loaded = False
+        self._load()
+
+    def _load(self) -> None:
+        try:
+            if TRACKS_PATH.exists():
+                with open(TRACKS_PATH, "r", encoding="utf-8") as f:
+                    raw_tracks = json.load(f)
+                    for idx, t in enumerate(raw_tracks):
+                        coords = t.get("coords") or []
+                        if len(coords) >= 2:
+                            lats = [c[0] for c in coords]
+                            lons = [c[1] for c in coords]
+                            self.tracks.append({
+                                "id": str(t.get("id", f"track-{idx}")),
+                                "name": t.get("name") or "Punjab Broad Gauge Rail",
+                                "coords": coords,
+                                "min_lat": min(lats),
+                                "max_lat": max(lats),
+                                "min_lon": min(lons),
+                                "max_lon": max(lons),
+                            })
+
+            station_map: Dict[str, Dict[str, Any]] = {}
+            city_coords: Dict[str, List[Tuple[float, float]]] = {}
+
+            if CROSSINGS_PATH.exists():
+                with open(CROSSINGS_PATH, "r", encoding="utf-8") as f:
+                    raw_crossings = json.load(f)
+                    for c in raw_crossings:
+                        city = (c.get("city") or "").strip()
+                        lat = c.get("latitude")
+                        lon = c.get("longitude")
+                        if lat is None or lon is None:
+                            continue
+
+                        self.crossings.append({
+                            "id": c.get("id"),
+                            "local_name": c.get("localName"),
+                            "official_lc_no": c.get("officialLcNo"),
+                            "city": city,
+                            "district": c.get("district"),
+                            "latitude": float(lat),
+                            "longitude": float(lon),
+                            "status": c.get("status", "Manned"),
+                            "railway_section": c.get("railwaySection", ""),
+                        })
+
+                        if city:
+                            city_coords.setdefault(city, []).append((float(lat), float(lon)))
+
+                        st = c.get("station") or {}
+                        st_code = (st.get("stationCode") or "").strip().upper()
+                        if st_code and st.get("latitude") is not None and st.get("longitude") is not None:
+                            if st_code not in station_map:
+                                station_map[st_code] = {
+                                    "code": st_code,
+                                    "name": st.get("stationName") or f"{city} Railway Station",
+                                    "city": (st.get("city") or city).strip(),
+                                    "district": (st.get("district") or c.get("district") or "").strip(),
+                                    "latitude": float(st["latitude"]),
+                                    "longitude": float(st["longitude"]),
+                                    "platforms": int(st.get("platforms") or 2),
+                                    "railway_line": st.get("railwayLine") or "Northern Railway Broad Gauge",
+                                    "division": st.get("division") or "Firozpur / Ambala (NR)",
+                                }
+                            st_city = station_map[st_code]["city"]
+                            if st_city:
+                                city_coords.setdefault(st_city, []).append(
+                                    (station_map[st_code]["latitude"], station_map[st_code]["longitude"])
+                                )
+
+            self.stations = list(station_map.values())
+
+            for city, pts in city_coords.items():
+                avg_lat = sum(p[0] for p in pts) / len(pts)
+                avg_lon = sum(p[1] for p in pts) / len(pts)
+                self.city_centers[city] = (round(avg_lat, 5), round(avg_lon, 5))
+
+            # Order cities: featured Punjab rail centers first, then alphabetical
+            featured_present = [c for c in FEATURED_CITIES if c in self.city_centers]
+            remaining = sorted([c for c in self.city_centers.keys() if c not in featured_present])
+            self.available_cities = featured_present + remaining
+            self.loaded = True
+            logger.info(
+                f"RailwayTopologyStore loaded: {len(self.tracks)} tracks, "
+                f"{len(self.stations)} stations, {len(self.crossings)} crossings across {len(self.available_cities)} cities."
+            )
+        except Exception as e:
+            logger.error(f"Failed to load railway topology data: {e}")
+
+    def resolve_city_center(self, city: str) -> Tuple[str, float, float]:
+        norm = city.strip()
+        for existing in self.city_centers:
+            if existing.lower() == norm.lower():
+                lat, lon = self.city_centers[existing]
+                return existing, lat, lon
+        # Partial match
+        for existing in self.city_centers:
+            if norm.lower() in existing.lower():
+                lat, lon = self.city_centers[existing]
+                return existing, lat, lon
+        # Fallback to Ludhiana
+        if "Ludhiana" in self.city_centers:
+            lat, lon = self.city_centers["Ludhiana"]
+            return "Ludhiana", lat, lon
+        return "Ludhiana", 30.91225, 75.84938
+
+    def get_city_topology(self, city: str, radius_km: float = 28.0) -> Dict[str, Any]:
+        resolved_city, c_lat, c_lon = self.resolve_city_center(city)
+
+        # Nearby stations within radius_km (prioritize exact city match + nearby corridor stations)
+        nearby_stations = []
+        for st in self.stations:
+            dist = haversine_km(c_lat, c_lon, st["latitude"], st["longitude"])
+            if st["city"].lower() == resolved_city.lower() or dist <= radius_km:
+                st_copy = dict(st)
+                st_copy["distance_km"] = round(dist, 2)
+                st_copy["is_primary_city"] = st["city"].lower() == resolved_city.lower()
+                nearby_stations.append(st_copy)
+
+        nearby_stations.sort(key=lambda s: (0 if s["is_primary_city"] else 1, s["distance_km"]))
+
+        # Nearby level crossings (cap cleanly for map responsiveness)
+        nearby_crossings = []
+        for cr in self.crossings:
+            dist = haversine_km(c_lat, c_lon, cr["latitude"], cr["longitude"])
+            if (cr["city"] or "").lower() == resolved_city.lower() or dist <= 18.0:
+                cr_copy = dict(cr)
+                cr_copy["distance_km"] = round(dist, 2)
+                nearby_crossings.append(cr_copy)
+        nearby_crossings.sort(key=lambda x: x["distance_km"])
+
+        # Bounding box (~0.32 deg ~= 35 km) for track segments
+        lat_pad = 0.32
+        lon_pad = 0.36
+        city_tracks = []
+        for t in self.tracks:
+            if (
+                t["max_lat"] >= c_lat - lat_pad
+                and t["min_lat"] <= c_lat + lat_pad
+                and t["max_lon"] >= c_lon - lon_pad
+                and t["min_lon"] <= c_lon + lon_pad
+            ):
+                city_tracks.append({
+                    "id": t["id"],
+                    "name": t["name"],
+                    "coords": t["coords"],
+                })
+
+        return {
+            "city": resolved_city,
+            "center": {"latitude": c_lat, "longitude": c_lon},
+            "stations": nearby_stations[:45],
+            "crossings": nearby_crossings[:80],
+            "tracks": city_tracks[:220],
+            "track_geometry_available": len(city_tracks) > 0,
+        }
+
+
+topology_store = RailwayTopologyStore()
+
+
+# ============================================================================
+# Auth Helper
+# ============================================================================
+
+def verify_admin_token(authorization: Optional[str], token_query: Optional[str] = None) -> Dict[str, Any]:
+    raw_token = None
+    if authorization and authorization.startswith("Bearer "):
+        raw_token = authorization.split(" ", 1)[1].strip()
+    elif token_query:
+        raw_token = token_query.strip()
+
+    if not raw_token:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing admin authorization token.")
+
+    payload = decode_access_token(raw_token)
+    if not payload or payload.get("role") != "admin":
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired admin session.")
+    return payload
+
+
+# ============================================================================
+# Landmarks Provider (TomTom Search Nearby API + Curated Local Landmarks)
+# ============================================================================
+
+def _build_fallback_landmarks(city: str, c_lat: float, c_lon: float, stations: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Provides realistic local civic landmarks near the city center & main station."""
+    primary_st = stations[0] if stations else {"latitude": c_lat, "longitude": c_lon, "name": f"{city} Junction"}
+    s_lat = primary_st["latitude"]
+    s_lon = primary_st["longitude"]
+    return [
+        {
+            "id": f"lm-{city}-bus",
+            "name": f"{city} Inter-State Bus Stand",
+            "category": "Transit Hub",
+            "icon": "🚌",
+            "latitude": round(s_lat - 0.0085, 5),
+            "longitude": round(s_lon + 0.0095, 5),
+            "source": "Curated Local Landmark",
+        },
+        {
+            "id": f"lm-{city}-hosp",
+            "name": f"Civil Hospital {city}",
+            "category": "Hospital",
+            "icon": "🏥",
+            "latitude": round(s_lat + 0.0102, 5),
+            "longitude": round(s_lon - 0.0078, 5),
+            "source": "Curated Local Landmark",
+        },
+        {
+            "id": f"lm-{city}-mkt",
+            "name": f"{city} Clock Tower / Main Chowk",
+            "category": "Major Landmark",
+            "icon": "🏛️",
+            "latitude": round(s_lat + 0.0042, 5),
+            "longitude": round(s_lon + 0.0061, 5),
+            "source": "Curated Local Landmark",
+        },
+        {
+            "id": f"lm-{city}-rob",
+            "name": f"{city} Railway Overbridge / GT Road",
+            "category": "Road Corridor",
+            "icon": "🌉",
+            "latitude": round(s_lat - 0.0048, 5),
+            "longitude": round(s_lon - 0.0092, 5),
+            "source": "Curated Local Landmark",
+        },
+    ]
+
+
+async def fetch_city_landmarks(city: str, c_lat: float, c_lon: float, stations: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    now = time.time()
+    cache_key = city.lower()
+    if cache_key in _landmark_cache:
+        ts, cached_list = _landmark_cache[cache_key]
+        if now - ts < _LANDMARK_CACHE_TTL_SEC:
+            return cached_list
+
+    landmarks = _build_fallback_landmarks(city, c_lat, c_lon, stations)
+
+    if TOMTOM_API_KEY and _tomtom_runtime_status.get("status") != "invalid_key":
+        try:
+            params = {
+                "key": TOMTOM_API_KEY,
+                "lat": c_lat,
+                "lon": c_lon,
+                "radius": 6000,
+                "limit": 12,
+                "categorySet": "7321,7315,7332,9942",  # Hospitals, Civic centers, Markets, Public transit
+            }
+            async with httpx.AsyncClient(timeout=6.0) as client:
+                resp = await client.get(TOMTOM_NEARBY_BASE, params=params)
+                if resp.status_code == 200:
+                    results = resp.json().get("results", [])
+                    tomtom_items = []
+                    for idx, r in enumerate(results):
+                        poi = r.get("poi") or {}
+                        pos = r.get("position") or {}
+                        if pos.get("lat") is None or pos.get("lon") is None:
+                            continue
+                        cat_list = poi.get("categories") or ["Landmark"]
+                        cat = cat_list[0].title()
+                        icon = "🏥" if "hospital" in cat.lower() else ("🚌" if "transit" in cat.lower() or "bus" in cat.lower() else "📍")
+                        tomtom_items.append({
+                            "id": f"tt-{r.get('id', idx)}",
+                            "name": poi.get("name") or "City Landmark",
+                            "category": cat,
+                            "icon": icon,
+                            "latitude": float(pos["lat"]),
+                            "longitude": float(pos["lon"]),
+                            "source": "TomTom Search POI",
+                        })
+                    if tomtom_items:
+                        landmarks = tomtom_items + landmarks[:2]
+                elif resp.status_code in (401, 403):
+                    _tomtom_runtime_status["status"] = "invalid_key"
+                    _tomtom_runtime_status["message"] = "Invalid or expired TomTom API key (HTTP 401/403)."
+        except Exception as e:
+            logger.debug(f"TomTom POI fetch fallback for {city}: {e}")
+
+    _landmark_cache[cache_key] = (now, landmarks)
+    return landmarks
+
+
+# ============================================================================
+# Crowd Level Provider (Configurable API or Realistic Station/Area Sensor Mock)
+# ============================================================================
+
+async def fetch_city_crowd_levels(
+    city: str,
+    stations: List[Dict[str, Any]],
+    simulate_unavailable: bool = False,
+) -> Tuple[List[Dict[str, Any]], str]:
+    """
+    Returns crowd indicator per station:
+      - green: Low crowd (< 40%)
+      - yellow: Medium crowd (40% - 70%)
+      - red: High crowd (> 70%)
+      - gray: Crowd data unavailable
+    """
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    if simulate_unavailable:
+        return [
+            {
+                "station_code": st["code"],
+                "station_name": st["name"],
+                "latitude": st["latitude"],
+                "longitude": st["longitude"],
+                "level": "unavailable",
+                "color": "gray",
+                "color_hex": "#94A3B8",
+                "label": "Crowd data unavailable",
+                "score_percent": None,
+                "crowd_count_estimate": None,
+                "platform_density": "Sensor offline",
+                "nearby_road_congestion": "Unknown",
+                "updated_at": now_iso,
+                "source": "Fallback (Sensor Unavailable)",
+            }
+            for st in stations[:20]
+        ], "unavailable"
+
+    if CROWD_API_URL:
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                resp = await client.get(CROWD_API_URL, params={"city": city})
+                if resp.status_code == 200:
+                    payload = resp.json()
+                    if isinstance(payload, list):
+                        return payload, "live_api"
+        except Exception as e:
+            logger.warning(f"External CROWD_API_URL error, falling back to simulator: {e}")
+
+    # Deterministic time-evolving crowd profile per station so admin sees Low, Medium, High, and Unavailable states clearly
+    t_bucket = int(time.time() / 30)
+    crowd_items: List[Dict[str, Any]] = []
+
+    for idx, st in enumerate(stations[:25]):
+        # Keep the outermost secondary halt station occasionally unavailable (Gray) so all 4 states show meaningfully
+        if idx > 3 and idx % 7 == 6:
+            crowd_items.append({
+                "station_code": st["code"],
+                "station_name": st["name"],
+                "latitude": st["latitude"],
+                "longitude": st["longitude"],
+                "level": "unavailable",
+                "color": "gray",
+                "color_hex": "#94A3B8",
+                "label": "Unavailable",
+                "score_percent": None,
+                "crowd_count_estimate": None,
+                "platform_density": "Telemetry offline",
+                "nearby_road_congestion": "Unavailable",
+                "updated_at": now_iso,
+                "source": "Crowd Telemetry Mock",
+            })
+            continue
+
+        # Major junction hubs (more platforms) run warmer crowd levels
+        base = 52 if st.get("platforms", 2) >= 3 or st.get("is_primary_city") else 28
+        wave = 26 * math.sin((t_bucket + idx * 1.9) * 0.45)
+        score = int(max(10, min(96, round(base + wave))))
+
+        if score < 40:
+            level, color, color_hex, label = "low", "green", "#10B981", "Low Crowd"
+            density, road = "Light footfall on platforms", "Smooth approach road"
+        elif score <= 70:
+            level, color, color_hex, label = "medium", "yellow", "#F59E0B", "Medium Crowd"
+            density, road = "Moderate passenger boarding", "Steady traffic at station gate"
+        else:
+            level, color, color_hex, label = "high", "red", "#EF4444", "High Crowd"
+            density, road = "Heavy platform & concourse rush", "Congested entry/exit road"
+
+        est_count = int(score * (14 if st.get("is_primary_city") else 5))
+
+        crowd_items.append({
+            "station_code": st["code"],
+            "station_name": st["name"],
+            "latitude": st["latitude"],
+            "longitude": st["longitude"],
+            "level": level,
+            "color": color,
+            "color_hex": color_hex,
+            "label": label,
+            "score_percent": score,
+            "crowd_count_estimate": est_count,
+            "platform_density": density,
+            "nearby_road_congestion": road,
+            "updated_at": now_iso,
+            "source": "Simulated Station Sensor Feed",
+        })
+
+    return crowd_items, "simulated"
+
+
+# ============================================================================
+# Live Train GPS Generator Along Real OSM Track Geometry
+# ============================================================================
+
+def _select_active_corridors(tracks: List[Dict[str, Any]], stations: List[Dict[str, Any]], count: int = 3) -> List[Dict[str, Any]]:
+    """Selects continuous OSM railway tracks near the selected city for active live trains."""
+    if not tracks:
+        return []
+
+    # Sort tracks by vertex count & span so trains run along substantial visible railway lines
+    def track_score(t: Dict[str, Any]) -> float:
+        coords = t["coords"]
+        total_km = 0.0
+        for i in range(len(coords) - 1):
+            total_km += haversine_km(coords[i][0], coords[i][1], coords[i + 1][0], coords[i + 1][1])
+        return total_km
+
+    ranked = sorted(tracks, key=track_score, reverse=True)
+    selected = []
+    for t in ranked:
+        if len(t["coords"]) >= 2 and track_score(t) >= 0.8:
+            selected.append(t)
+        if len(selected) >= count:
+            break
+
+    if not selected:
+        selected = ranked[:count]
+
+    corridors = []
+    for idx, t in enumerate(selected):
+        coords = t["coords"]
+        # Find ordered stations nearest to this track corridor
+        corridor_stations = []
+        for st in stations:
+            min_d = min(haversine_km(st["latitude"], st["longitude"], c[0], c[1]) for c in coords)
+            if min_d <= 8.0:
+                corridor_stations.append(st)
+
+        # Fallback to closest 2 stations if track passes slightly away from station markers
+        if len(corridor_stations) < 2 and stations:
+            mid = coords[len(coords) // 2]
+            by_dist = sorted(stations, key=lambda s: haversine_km(s["latitude"], s["longitude"], mid[0], mid[1]))
+            corridor_stations = by_dist[:3]
+
+        corridors.append({
+            "track": t,
+            "coords": coords,
+            "stations": corridor_stations,
+        })
+    return corridors
+
+
+def _interpolate_along_polyline(coords: List[List[float]], progress_0_to_1: float) -> Tuple[float, float, float]:
+    """Interpolates (lat, lon, heading_deg) along a polyline for progress in [0, 1]."""
+    if len(coords) < 2:
+        return coords[0][0], coords[0][1], 0.0
+
+    seg_lengths = []
+    total = 0.0
+    for i in range(len(coords) - 1):
+        d = haversine_km(coords[i][0], coords[i][1], coords[i + 1][0], coords[i + 1][1])
+        seg_lengths.append(d)
+        total += d
+
+    if total <= 1e-6:
+        return coords[0][0], coords[0][1], 0.0
+
+    target = max(0.0, min(1.0, progress_0_to_1)) * total
+    acc = 0.0
+    for i, seg_len in enumerate(seg_lengths):
+        if acc + seg_len >= target or i == len(seg_lengths) - 1:
+            local_t = (target - acc) / max(seg_len, 1e-6)
+            local_t = max(0.0, min(1.0, local_t))
+            a, b = coords[i], coords[i + 1]
+            lat = a[0] + local_t * (b[0] - a[0])
+            lon = a[1] + local_t * (b[1] - a[1])
+            hdg = bearing_deg(a[0], a[1], b[0], b[1])
+            return lat, lon, hdg
+        acc += seg_len
+
+    return coords[-1][0], coords[-1][1], 0.0
+
+
+async def fetch_city_live_trains(
+    city: str,
+    topology: Dict[str, Any],
+    simulate_gps_delay: bool = False,
+    simulate_train_offline: bool = False,
+) -> Tuple[List[Dict[str, Any]], str]:
+    """
+    Fetches live train GPS feeds (from external LIVE_TRAIN_API_URL if configured,
+    or realistic noisy GPS telemetry along actual OSM tracks for Kalman validation).
+    """
+    if simulate_train_offline:
+        return [], "unavailable"
+
+    if LIVE_TRAIN_API_URL:
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                resp = await client.get(LIVE_TRAIN_API_URL, params={"city": city})
+                if resp.status_code == 200:
+                    data = resp.json()
+                    if isinstance(data, list) and data:
+                        return data, "live_api"
+        except Exception as e:
+            logger.warning(f"External LIVE_TRAIN_API_URL unavailable, falling back to track simulator: {e}")
+
+    tracks = topology.get("tracks") or []
+    stations = topology.get("stations") or []
+    corridors = _select_active_corridors(tracks, stations, count=3)
+    if not corridors:
+        return [], "no_tracks"
+
+    now_sec = time.time()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    trains: List[Dict[str, Any]] = []
+
+    for idx, corr in enumerate(corridors):
+        meta = PUNJAB_CORRIDOR_TRAINS[idx % len(PUNJAB_CORRIDOR_TRAINS)]
+        coords = corr["coords"]
+        # Continuous back-and-forth progress along the track corridor
+        cycle_seconds = 180.0 + idx * 45.0
+        phase = ((now_sec + idx * 53.0) % (cycle_seconds * 2)) / cycle_seconds
+        forward = phase <= 1.0
+        progress = phase if forward else (2.0 - phase)
+
+        ordered_coords = coords if forward else list(reversed(coords))
+        true_lat, true_lon, true_hdg = _interpolate_along_polyline(ordered_coords, progress if forward else (1.0 - progress))
+
+        # Inject realistic GPS noise (~15m to ~45m jitter) so Kalman Filter actively smooths the raw GPS!
+        noise_freq = now_sec * (0.9 + idx * 0.25)
+        jitter_m = 18.0 + 16.0 * abs(math.sin(noise_freq * 0.7))
+        # Periodic spike on train #2 every ~35s to visibly demonstrate Kalman outlier down-weighting/rejection!
+        is_low_acc_burst = (idx == 1 and int(now_sec) % 35 in (0, 1, 2))
+        if is_low_acc_burst:
+            jitter_m = 95.0
+            gps_acc = 115.0
+        else:
+            gps_acc = round(10.0 + 18.0 * abs(math.cos(noise_freq * 0.5)), 1)
+
+        lat_noise = (jitter_m * math.sin(noise_freq * 1.7)) / 111139.0
+        lon_noise = (jitter_m * math.cos(noise_freq * 1.3)) / (111139.0 * max(0.2, math.cos(math.radians(true_lat))))
+
+        speed_variation = 6.0 * math.sin(now_sec * 0.15 + idx)
+        speed_kmh = round(max(24.0, meta["base_speed_kmh"] + speed_variation), 1)
+
+        route_st = corr["stations"] if forward else list(reversed(corr["stations"]))
+        route_station_objs = [
+            {
+                "code": s["code"],
+                "name": s["name"],
+                "latitude": s["latitude"],
+                "longitude": s["longitude"],
+            }
+            for s in route_st
+        ]
+
+        curr_st_label = f"{route_st[0]['name']} ({route_st[0]['code']})" if route_st else f"{city} Approach"
+        next_st_label = f"{route_st[-1]['name']} ({route_st[-1]['code']})" if len(route_st) > 1 else curr_st_label
+
+        is_delayed_sample = simulate_gps_delay and idx == 0
+
+        trains.append({
+            "train_number": meta["train_number"],
+            "train_name": meta["train_name"],
+            "train_type": meta["train_type"],
+            "raw_latitude": None if is_delayed_sample else round(true_lat + lat_noise, 6),
+            "raw_longitude": None if is_delayed_sample else round(true_lon + lon_noise, 6),
+            "gps_accuracy_meters": gps_acc,
+            "raw_speed_kmh": speed_kmh,
+            "heading_deg": round(true_hdg, 1),
+            "current_station": curr_st_label,
+            "next_station": next_st_label,
+            "route_name": corr["track"]["name"],
+            "route_status": meta["route_status"],
+            "route_stations": route_station_objs,
+            "route_coordinates": ordered_coords,
+            "gps_delayed": is_delayed_sample,
+            "timestamp": now_iso,
+            "source": "Simulated Track GPS (Kalman Validation)",
+        })
+
+    return trains, "simulated"
+
+
+# ============================================================================
+# REST Endpoints
+# ============================================================================
+
+@router.get("/config", summary="Get TomTom Map Configuration & Kalman Parameters")
+async def get_map_config(authorization: Optional[str] = Header(None)):
+    verify_admin_token(authorization)
+    return {
+        "status": "ok",
+        "tomtom_configured": bool(TOMTOM_API_KEY),
+        "tomtom_status": _tomtom_runtime_status["status"],
+        "tomtom_message": _tomtom_runtime_status["message"],
+        "tile_url_template": "/apis/admin/map/tiles/{style}/{z}/{x}/{y}.png",
+        "available_cities": topology_store.available_cities,
+        "default_city": "Ludhiana",
+        "poll_interval_seconds": TRAIN_POLL_INTERVAL_SECONDS,
+        "kalman_config": {
+            "state_model": ["latitude", "longitude", "velocityLatitude", "velocityLongitude"],
+            "processNoisePosVarPerSec": 1.5e-11,
+            "processNoiseVelVarPerSec": 2.5e-10,
+            "poorAccuracyThresholdMeters": 75,
+            "maxRealisticSpeedKmh": 165,
+            "trackUncertainThresholdMeters": 250,
+            "maxPredictionHoldSeconds": 45,
+        },
+        "dataset_summary": {
+            "tracks": len(topology_store.tracks),
+            "stations": len(topology_store.stations),
+            "crossings": len(topology_store.crossings),
+            "cities": len(topology_store.available_cities),
+        },
+    }
+
+
+@router.get("/tomtom-health", summary="Verify Server-Side TomTom API Key")
+async def check_tomtom_health(authorization: Optional[str] = Header(None)):
+    verify_admin_token(authorization)
+    if not TOMTOM_API_KEY:
+        _tomtom_runtime_status.update({
+            "status": "missing_key",
+            "message": "TOMTOM_API_KEY environment variable is not configured.",
+            "last_checked": datetime.now(timezone.utc).isoformat(),
+        })
+        return _tomtom_runtime_status
+
+    test_url = f"{TOMTOM_TILE_BASE}/night/10/728/420.png"
+    try:
+        async with httpx.AsyncClient(timeout=6.0) as client:
+            resp = await client.get(test_url, params={"key": TOMTOM_API_KEY, "tileSize": 256})
+            if resp.status_code == 200:
+                _tomtom_runtime_status.update({
+                    "status": "ok",
+                    "message": "TomTom Maps API connected and serving tiles.",
+                    "last_checked": datetime.now(timezone.utc).isoformat(),
+                })
+            elif resp.status_code in (401, 403):
+                _tomtom_runtime_status.update({
+                    "status": "invalid_key",
+                    "message": "Invalid or expired TomTom API key (HTTP 401/403).",
+                    "last_checked": datetime.now(timezone.utc).isoformat(),
+                })
+            else:
+                _tomtom_runtime_status.update({
+                    "status": "error",
+                    "message": f"TomTom Map API returned HTTP {resp.status_code}.",
+                    "last_checked": datetime.now(timezone.utc).isoformat(),
+                })
+    except Exception as e:
+        _tomtom_runtime_status.update({
+            "status": "error",
+            "message": f"TomTom Map service unreachable: {e}",
+            "last_checked": datetime.now(timezone.utc).isoformat(),
+        })
+    return _tomtom_runtime_status
+
+
+@router.get("/tiles/{style}/{z}/{x}/{y}.png", summary="Authenticated TomTom Raster Tile Proxy")
+async def proxy_tomtom_tile(
+    style: str,
+    z: int,
+    x: int,
+    y: int,
+    authorization: Optional[str] = Header(None),
+    token: Optional[str] = Query(None),
+):
+    verify_admin_token(authorization, token_query=token)
+
+    clean_style = "night" if style.lower() == "night" else "main"
+    if not TOMTOM_API_KEY:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={
+                "error_code": "TOMTOM_KEY_MISSING",
+                "message": "TOMTOM_API_KEY is not configured on the server.",
+            },
+        )
+
+    cache_key = f"{clean_style}/{z}/{x}/{y}"
+    now = time.time()
+    if cache_key in _tile_cache:
+        ts, img_bytes = _tile_cache[cache_key]
+        if now - ts < _TILE_CACHE_TTL_SEC:
+            _tile_cache.move_to_end(cache_key)
+            return Response(content=img_bytes, media_type="image/png", headers={"Cache-Control": "public, max-age=1800"})
+
+    url = f"{TOMTOM_TILE_BASE}/{clean_style}/{z}/{x}/{y}.png"
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.get(url, params={"key": TOMTOM_API_KEY, "tileSize": 256})
+            if resp.status_code == 200:
+                _tomtom_runtime_status["status"] = "ok"
+                _tomtom_runtime_status["message"] = "TomTom Maps API connected."
+                _tile_cache[cache_key] = (now, resp.content)
+                while len(_tile_cache) > _TILE_CACHE_MAX:
+                    _tile_cache.popitem(last=False)
+                return Response(content=resp.content, media_type="image/png", headers={"Cache-Control": "public, max-age=1800"})
+            if resp.status_code in (401, 403):
+                _tomtom_runtime_status["status"] = "invalid_key"
+                _tomtom_runtime_status["message"] = "Invalid or expired TomTom API key."
+                return JSONResponse(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    content={"error_code": "TOMTOM_KEY_INVALID", "message": "Invalid or expired TomTom API key."},
+                )
+            return JSONResponse(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                content={"error_code": "TOMTOM_TILE_ERROR", "message": f"TomTom tile server returned {resp.status_code}."},
+            )
+    except Exception as e:
+        return JSONResponse(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            content={"error_code": "TOMTOM_UNREACHABLE", "message": f"TomTom map load failure: {e}"},
+        )
+
+
+@router.get("/topology", summary="Get City Railway Topology, Stations, Tracks, Crossings & Landmarks")
+async def get_city_topology(
+    city: str = Query("Ludhiana", description="Punjab city name"),
+    authorization: Optional[str] = Header(None),
+):
+    verify_admin_token(authorization)
+    topo = topology_store.get_city_topology(city)
+    landmarks = await fetch_city_landmarks(
+        topo["city"],
+        topo["center"]["latitude"],
+        topo["center"]["longitude"],
+        topo["stations"],
+    )
+    topo["landmarks"] = landmarks
+    topo["tomtom_status"] = _tomtom_runtime_status["status"]
+    return topo
+
+
+@router.get("/live", summary="Get Live Train GPS Telemetry & Station Crowd Levels")
+async def get_city_live_data(
+    city: str = Query("Ludhiana", description="Punjab city name"),
+    simulate_gps_delay: bool = Query(False),
+    simulate_train_offline: bool = Query(False),
+    simulate_crowd_unavailable: bool = Query(False),
+    authorization: Optional[str] = Header(None),
+):
+    verify_admin_token(authorization)
+    topo = topology_store.get_city_topology(city)
+    trains, train_status = await fetch_city_live_trains(
+        topo["city"],
+        topo,
+        simulate_gps_delay=simulate_gps_delay,
+        simulate_train_offline=simulate_train_offline,
+    )
+    crowd, crowd_status = await fetch_city_crowd_levels(
+        topo["city"],
+        topo["stations"],
+        simulate_unavailable=simulate_crowd_unavailable,
+    )
+
+    warnings = []
+    if _tomtom_runtime_status["status"] != "ok":
+        warnings.append(_tomtom_runtime_status["message"])
+    if train_status == "unavailable":
+        warnings.append("Live location temporarily unavailable")
+    elif not topo.get("track_geometry_available"):
+        warnings.append("Train route data unavailable")
+    if crowd_status == "unavailable":
+        warnings.append("Crowd data unavailable")
+
+    return {
+        "status": "ok",
+        "city": topo["city"],
+        "trains": trains,
+        "crowd": crowd,
+        "feed_health": {
+            "tomtom_status": _tomtom_runtime_status["status"],
+            "train_feed_status": train_status,
+            "crowd_feed_status": crowd_status,
+            "warnings": warnings,
+        },
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+# ============================================================================
+# WebSocket Live Stream Endpoint for /admin Map View
+# ============================================================================
+
+async def admin_map_websocket_handler(websocket: WebSocket) -> None:
+    token = websocket.query_params.get("token", "").strip()
+    payload = decode_access_token(token) if token else None
+    if not payload or payload.get("role") != "admin":
+        await websocket.close(code=4401)
+        return
+
+    await websocket.accept()
+    city = websocket.query_params.get("city", "Ludhiana").strip() or "Ludhiana"
+    interval_sec = max(2, min(30, int(websocket.query_params.get("interval", str(TRAIN_POLL_INTERVAL_SECONDS)))))
+    paused = False
+    sim_flags = {
+        "gps_delay": False,
+        "train_offline": False,
+        "crowd_unavailable": False,
+    }
+
+    async def send_snapshot() -> None:
+        topo = topology_store.get_city_topology(city)
+        trains, train_status = await fetch_city_live_trains(
+            topo["city"],
+            topo,
+            simulate_gps_delay=sim_flags["gps_delay"],
+            simulate_train_offline=sim_flags["train_offline"],
+        )
+        crowd, crowd_status = await fetch_city_crowd_levels(
+            topo["city"],
+            topo["stations"],
+            simulate_unavailable=sim_flags["crowd_unavailable"],
+        )
+        await websocket.send_text(
+            json.dumps({
+                "type": "telemetry",
+                "city": topo["city"],
+                "trains": trains,
+                "crowd": crowd,
+                "paused": paused,
+                "feed_health": {
+                    "tomtom_status": _tomtom_runtime_status["status"],
+                    "train_feed_status": train_status,
+                    "crowd_feed_status": crowd_status,
+                },
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            })
+        )
+
+    try:
+        await send_snapshot()
+
+        while True:
+            # Wait up to interval_sec for incoming client commands
+            try:
+                raw_msg = await asyncio.wait_for(websocket.receive_text(), timeout=float(interval_sec))
+                msg = json.loads(raw_msg)
+                action = (msg.get("action") or "").lower()
+
+                if action == "ping":
+                    await websocket.send_text(json.dumps({"type": "pong", "timestamp": datetime.now(timezone.utc).isoformat()}))
+                elif action == "set_city" and msg.get("city"):
+                    city = str(msg["city"]).strip()
+                    await send_snapshot()
+                elif action == "pause":
+                    paused = True
+                    await websocket.send_text(json.dumps({"type": "state", "paused": True}))
+                elif action == "resume":
+                    paused = False
+                    await send_snapshot()
+                elif action == "set_interval" and msg.get("interval"):
+                    interval_sec = max(2, min(30, int(msg["interval"])))
+                elif action == "set_sim_flags":
+                    sim_flags["gps_delay"] = bool(msg.get("gps_delay", False))
+                    sim_flags["train_offline"] = bool(msg.get("train_offline", False))
+                    sim_flags["crowd_unavailable"] = bool(msg.get("crowd_unavailable", False))
+                    await send_snapshot()
+                elif action == "refresh":
+                    await send_snapshot()
+            except asyncio.TimeoutError:
+                if not paused:
+                    await send_snapshot()
+            except json.JSONDecodeError:
+                pass
+    except WebSocketDisconnect:
+        logger.info("Admin Map WebSocket disconnected.")
+    except Exception as e:
+        logger.debug(f"Admin Map WebSocket closed: {e}")

@@ -1,0 +1,120 @@
+"""
+Automated Tests for Admin Live Railway Map APIs, TomTom Proxy, Crowd Provider, and WebSocket Stream.
+"""
+
+import os
+import sys
+from fastapi.testclient import TestClient
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from main import app
+from auth import ADMIN_USERNAME, ADMIN_PASSWORD
+
+client = TestClient(app)
+
+
+def _get_admin_token() -> str:
+    res = client.post("/apis/admin/login", json={"username": ADMIN_USERNAME, "password": ADMIN_PASSWORD})
+    assert res.status_code == 200, res.text
+    return res.json()["token"]
+
+
+def test_admin_map_routes_and_auth():
+    # /admin and /admin/map should return HTML
+    r1 = client.get("/admin")
+    assert r1.status_code == 200
+    assert "tomtomRailwayMap" in r1.text
+
+    r2 = client.get("/admin/map")
+    assert r2.status_code == 200
+    assert "adminMapController.js" in r2.text
+
+    # Unauthenticated API requests must be rejected
+    r_unauth = client.get("/apis/admin/map/config")
+    assert r_unauth.status_code == 401
+    print("✓ test_admin_map_routes_and_auth passed")
+
+
+def test_map_config_and_topology():
+    token = _get_admin_token()
+    headers = {"Authorization": f"Bearer {token}"}
+
+    cfg_res = client.get("/apis/admin/map/config", headers=headers)
+    assert cfg_res.status_code == 200, cfg_res.text
+    cfg = cfg_res.json()
+    assert cfg["status"] == "ok"
+    assert "Ludhiana" in cfg["available_cities"]
+    assert cfg["dataset_summary"]["tracks"] >= 1000
+    assert cfg["dataset_summary"]["stations"] >= 300
+
+    topo_res = client.get("/apis/admin/map/topology?city=Ludhiana", headers=headers)
+    assert topo_res.status_code == 200, topo_res.text
+    topo = topo_res.json()
+    assert topo["city"] == "Ludhiana"
+    assert topo["track_geometry_available"] is True
+    assert len(topo["tracks"]) > 0
+    assert len(topo["stations"]) > 0
+    assert len(topo["landmarks"]) > 0
+    print("✓ test_map_config_and_topology passed")
+
+
+def test_live_trains_crowd_and_fallbacks():
+    token = _get_admin_token()
+    headers = {"Authorization": f"Bearer {token}"}
+
+    live_res = client.get("/apis/admin/map/live?city=Ludhiana", headers=headers)
+    assert live_res.status_code == 200, live_res.text
+    data = live_res.json()
+    assert len(data["trains"]) >= 1
+    assert len(data["crowd"]) >= 1
+    sample_train = data["trains"][0]
+    assert "raw_latitude" in sample_train
+    assert "raw_longitude" in sample_train
+    assert "route_coordinates" in sample_train
+
+    # Crowd unavailable fallback simulation
+    crowd_na = client.get("/apis/admin/map/live?city=Ludhiana&simulate_crowd_unavailable=true", headers=headers)
+    assert crowd_na.status_code == 200
+    crowd_data = crowd_na.json()
+    assert crowd_data["feed_health"]["crowd_feed_status"] == "unavailable"
+    assert all(c["color"] == "gray" for c in crowd_data["crowd"])
+
+    # Train offline fallback simulation
+    train_off = client.get("/apis/admin/map/live?city=Ludhiana&simulate_train_offline=true", headers=headers)
+    assert train_off.status_code == 200
+    assert train_off.json()["feed_health"]["train_feed_status"] == "unavailable"
+    assert "Live location temporarily unavailable" in train_off.json()["feed_health"]["warnings"]
+
+    # Tile proxy without TOMTOM_API_KEY configured must fail gracefully (503) instead of exposing/crashing
+    tile_res = client.get("/apis/admin/map/tiles/night/10/728/420.png", headers=headers)
+    assert tile_res.status_code in (200, 401, 503)
+    print("✓ test_live_trains_crowd_and_fallbacks passed")
+
+
+def test_admin_map_websocket():
+    token = _get_admin_token()
+    with client.websocket_connect(f"/ws/admin/map?token={token}&city=Amritsar&interval=3") as ws:
+        initial = ws.receive_json()
+        assert initial["type"] == "telemetry"
+        assert initial["city"] == "Amritsar"
+        assert len(initial["trains"]) >= 1
+
+        ws.send_json({"action": "ping"})
+        pong = ws.receive_json()
+        assert pong["type"] == "pong"
+
+        ws.send_json({"action": "set_city", "city": "Jalandhar"})
+        switched = ws.receive_json()
+        assert switched["type"] == "telemetry"
+        assert switched["city"] == "Jalandhar"
+    print("✓ test_admin_map_websocket passed")
+
+
+if __name__ == "__main__":
+    print("Running Live Railway Map Test Suite...")
+    test_admin_map_routes_and_auth()
+    test_map_config_and_topology()
+    test_live_trains_crowd_and_fallbacks()
+    test_admin_map_websocket()
+    print("\nALL LIVE RAILWAY MAP TESTS PASSED SUCCESSFULLY!")

@@ -24,6 +24,10 @@ services:
         value: 3.11.9
       - key: ENV_MODE
         value: prod
+      - key: TOMTOM_API_KEY
+        sync: false
+      - key: TRAIN_POLL_INTERVAL_SECONDS
+        value: "5"
       - key: FAST2SMS_API_KEY
         value: 8FedZJlkWMsixwWiWyCbj3QyF3QedIVBqFEMWMOeRmvhCPLq9ZKQgpjcsSVQrLdaShTr5mdXRxmUpdNK
       - key: FIREBASE_API_KEY

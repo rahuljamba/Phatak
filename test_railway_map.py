@@ -114,10 +114,33 @@ def test_admin_map_websocket():
     print("✓ test_admin_map_websocket passed")
 
 
+def test_mobile_ntes_corridor_endpoints():
+    tt_res = client.get("/api/station/LDH/timetable")
+    assert tt_res.status_code == 200, tt_res.text
+    tt_data = tt_res.json()
+    assert tt_data["station_code"] == "LDH"
+    assert "trains" in tt_data
+
+    st_res = client.get("/api/crossing/status?station_code=DHW&lat=31.9515&lon=75.3240")
+    assert st_res.status_code == 200, st_res.text
+    st_data = st_res.json()
+    assert st_data["accuracy"] >= 85
+    assert st_data["status"] in ("OPEN", "CLOSED", "APPROACHING")
+
+    with client.websocket_connect("/ws/city/dhariwal?station_code=DHW") as ws:
+        init_msg = ws.receive_json()
+        assert init_msg["type"] == "city_status_update"
+        assert init_msg["data"]["accuracy"] >= 85
+        ws.send_text("ping")
+        assert ws.receive_text() == "pong"
+    print("✓ test_mobile_ntes_corridor_endpoints passed")
+
+
 if __name__ == "__main__":
     print("Running Live Railway Map Test Suite...")
     test_admin_map_routes_and_auth()
     test_map_config_and_topology()
     test_live_trains_crowd_and_fallbacks()
     test_admin_map_websocket()
+    test_mobile_ntes_corridor_endpoints()
     print("\nALL LIVE RAILWAY MAP TESTS PASSED SUCCESSFULLY!")

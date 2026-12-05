@@ -21,9 +21,10 @@ STATIC_INDEX = STATIC_DIR / "index.html"
 STATIC_DASHBOARD = STATIC_DIR / "dashboard.html"
 STATIC_ADMIN = STATIC_DIR / "admin.html"
 
-# Import authentication, admin, and live railway map routers
+# Import authentication, admin, live railway map, and NTES corridor routers
 from auth import router as auth_router, admin_router
 from railway_map import router as railway_map_router, admin_map_websocket_handler
+from corridor_engine import router as corridor_router, city_websocket_handler
 
 app = FastAPI(
     title="Phatak Punjab Backend",
@@ -42,10 +43,11 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Mount authentication, admin & live map routers
+# Mount authentication, admin, live map & NTES corridor routers
 app.include_router(auth_router)
 app.include_router(admin_router)
 app.include_router(railway_map_router)
+app.include_router(corridor_router)
 
 # Mount static files directory if it exists
 if STATIC_DIR.exists():
@@ -555,3 +557,9 @@ async def websocket_phatak(websocket: WebSocket):
 async def websocket_admin_map(websocket: WebSocket):
     """Authenticated Admin Live Railway Map WebSocket Stream."""
     await admin_map_websocket_handler(websocket)
+
+
+@app.websocket("/ws/city/{city}")
+async def websocket_city(websocket: WebSocket, city: str, station_code: Optional[str] = None):
+    """Mobile App Live City Corridor WebSocket Stream (NTES + TomTom)."""
+    await city_websocket_handler(websocket, city=city, station_code=station_code)

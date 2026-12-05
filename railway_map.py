@@ -34,7 +34,7 @@ CROSSINGS_PATH = DATA_DIR / "PunjabRailwayCrossings.json"
 
 # Environment-driven configuration (NEVER hardcode secrets in frontend code)
 TOMTOM_API_KEY = os.environ.get("TOMTOM_API_KEY", "").strip()
-TRAIN_POLL_INTERVAL_SECONDS = max(2, int(os.environ.get("TRAIN_POLL_INTERVAL_SECONDS", "5")))
+TRAIN_POLL_INTERVAL_SECONDS = max(2, int(os.environ.get("TRAIN_POLL_INTERVAL_SECONDS", "2")))
 CROWD_API_URL = os.environ.get("CROWD_API_URL", "").strip()
 LIVE_TRAIN_API_URL = os.environ.get("LIVE_TRAIN_API_URL", "").strip()
 
@@ -149,6 +149,22 @@ def bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
 # Railway Dataset Loader & Indexer
 # ============================================================================
 
+def short_phatak_name(local_name: Optional[str], official_lc_no: Optional[str], city: str = "") -> str:
+    """Produces a concise single-line Phatak label suitable for overhead map rendering."""
+    raw = (local_name or "").strip()
+    if "/" in raw:
+        parts = [p.strip() for p in raw.split("/") if p.strip()]
+        raw = parts[-1] if len(parts[-1]) <= 22 else parts[0]
+    raw = raw.replace(" Railway Crossing", "").replace(" Crossing", "").replace(" Phatak", "").strip()
+    if raw.endswith("#1") or raw.endswith("#2"):
+        raw = raw[:-2].strip()
+    if not raw:
+        raw = f"{city} {(official_lc_no or 'Phatak').strip()}".strip()
+    if len(raw) > 22:
+        raw = raw[:20].rstrip() + ".."
+    return raw
+
+
 class RailwayTopologyStore:
     """Loads Punjab OSM tracks, stations, and crossings once at startup."""
 
@@ -197,6 +213,7 @@ class RailwayTopologyStore:
                         self.crossings.append({
                             "id": c.get("id"),
                             "local_name": c.get("localName"),
+                            "short_name": short_phatak_name(c.get("localName"), c.get("officialLcNo"), city),
                             "official_lc_no": c.get("officialLcNo"),
                             "city": city,
                             "district": c.get("district"),
@@ -753,7 +770,7 @@ async def get_map_config(authorization: Optional[str] = Header(None)):
         "tomtom_configured": bool(TOMTOM_API_KEY),
         "tomtom_status": _tomtom_runtime_status["status"],
         "tomtom_message": _tomtom_runtime_status["message"],
-        "default_style": "main",
+        "default_style": "voyager",
         "tile_url_template": "/apis/admin/map/tiles/{style}/{z}/{x}/{y}.png",
         "traffic_tile_url_template": "/apis/admin/map/traffic-tiles/{z}/{x}/{y}.png",
         "available_cities": topology_store.available_cities,

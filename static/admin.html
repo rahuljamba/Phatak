@@ -148,6 +148,7 @@
               <p class="text-[10px] text-slate-400">Control Center</p>
             </div>
           </a>
+          <button onclick="toggleSidebarVisibility()" class="hidden md:inline-flex px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold" title="Hide Sidebar">«</button>
           <button onclick="toggleMobileSidebar(false)" class="md:hidden text-slate-400 hover:text-white text-lg px-1">✕</button>
         </div>
 
@@ -224,6 +225,15 @@
               aria-label="Open menu"
             >
               <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M4 6h16M4 12h16M4 18h16"/></svg>
+            </button>
+            <button
+              id="desktopSidebarToggleBtn"
+              onclick="toggleSidebarVisibility()"
+              class="hidden md:inline-flex items-center space-x-1.5 px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-bold shrink-0"
+              title="Hide or show left menu"
+            >
+              <span>☰</span>
+              <span id="desktopSidebarToggleText">Hide Menu</span>
             </button>
             <h1 id="activeSectionTitle" class="text-sm sm:text-base font-extrabold text-white tracking-tight truncate">
               Registered Users Intelligence
@@ -503,10 +513,11 @@
           </select>
         </div>
 
-        <div class="w-32">
-          <label class="block text-[10px] font-bold text-slate-400 uppercase mb-1">TomTom Style</label>
+        <div class="w-40">
+          <label class="block text-[10px] font-bold text-slate-400 uppercase mb-1">Map Style</label>
           <select id="mapStyleSelect" class="w-full px-2 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white focus:outline-none focus:border-blue-500">
-            <option value="main" selected>TomTom Light</option>
+            <option value="voyager" selected>Google-Style Street</option>
+            <option value="main">TomTom Light</option>
             <option value="night">TomTom Dark</option>
           </select>
         </div>
@@ -514,8 +525,8 @@
         <div class="w-20">
           <label class="block text-[10px] font-bold text-slate-400 uppercase mb-1">Refresh</label>
           <select id="mapIntervalSelect" class="w-full px-2 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white font-mono focus:outline-none focus:border-blue-500">
-            <option value="2">2s</option>
-            <option value="5" selected>5s</option>
+            <option value="2" selected>2s</option>
+            <option value="5">5s</option>
             <option value="10">10s</option>
             <option value="15">15s</option>
           </select>
@@ -629,6 +640,24 @@
     }
 
     let currentAdminSection = 'users';
+    let isDesktopSidebarHidden = false;
+
+    function toggleSidebarVisibility() {
+      const sidebar = document.getElementById('adminSidebar');
+      const btnText = document.getElementById('desktopSidebarToggleText');
+      if (!sidebar) return;
+      isDesktopSidebarHidden = !isDesktopSidebarHidden;
+      if (isDesktopSidebarHidden) {
+        sidebar.classList.add('md:hidden');
+        if (btnText) btnText.textContent = 'Show Menu';
+      } else {
+        sidebar.classList.remove('md:hidden');
+        if (btnText) btnText.textContent = 'Hide Menu';
+      }
+      if (window.adminMapCtrl?.map) {
+        setTimeout(() => window.adminMapCtrl.map.resize(), 80);
+      }
+    }
 
     function toggleMobileSidebar(open) {
       const sidebar = document.getElementById('adminSidebar');

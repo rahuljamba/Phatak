@@ -1,65 +1,77 @@
 /**
- * Admin Crossing Map Controller (Full-Screen TomTom Light Overhead View)
+ * Admin Crossing Map Controller (Full-Screen Overhead View)
  *
- * Renders:
- * - TomTom Light Base Map (default 'main', with optional 'night')
- * - TomTom Live Road Traffic Flow Layer around every Phatak crossing
+ * Features:
+ * - Google-Style Crisp Street Map ('voyager') + TomTom Light ('main') + TomTom Dark ('night')
+ * - TomTom Live Road Traffic Flow ('relative0') & Station Crowd Halos
  * - Strictly 12:00 Overhead Top-Down Camera (pitch = 0, bearing = 0, locked)
  * - Unbroken Full Punjab Railway Track Network (all 1,005 tracks)
- * - Custom Phatak Barrier Gate Icons, Railway Station Logos, and Small Rotated Train Icons
- * - Crowd Level Halos (Green / Yellow / Red / Gray) & City Landmarks
- * - All telemetry powered by reusable 4D Kalman Filter + Track Matching ES modules
+ * - Real Framed Photo Icons for Phataks (/static/images/phatak_gate.png),
+ *   Older Heritage Railway Stations (/static/images/old_station.png),
+ *   and Express Trains (/static/images/indian_train.png)
+ * - Single-line short Phatak names
+ * - Smooth continuous 60fps Kalman-guided train glide (zero jerky stops)
  */
 
 import { TrainStateManager } from './railway/trainStateManager.js';
-import { compassDirectionFromBearing } from './railway/geoUtils.js';
 
-function svgToDataUrl(svgString) {
-  return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svgString.trim());
-}
-
-function loadSvgImage(map, id, svgString) {
+function loadFramedCircularPhoto(map, id, imageUrl, ringColor = '#ffffff', size = 84) {
   return new Promise((resolve) => {
     if (map.hasImage(id)) {
       resolve();
       return;
     }
-    const img = new Image(64, 64);
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
     img.onload = () => {
       try {
+        const canvas = document.createElement('canvas');
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext('2d');
+        const center = size / 2;
+        const radius = center - 5;
+
+        // Soft drop shadow
+        ctx.save();
+        ctx.shadowColor = 'rgba(15, 23, 42, 0.45)';
+        ctx.shadowBlur = 6;
+        ctx.shadowOffsetY = 2;
+        ctx.beginPath();
+        ctx.arc(center, center, radius + 2, 0, Math.PI * 2);
+        ctx.fillStyle = '#ffffff';
+        ctx.fill();
+        ctx.restore();
+
+        // Clipped circular photo
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(center, center, radius - 2, 0, Math.PI * 2);
+        ctx.closePath();
+        ctx.clip();
+        ctx.drawImage(img, 4, 4, size - 8, size - 8);
+        ctx.restore();
+
+        // Outer ring accent
+        ctx.beginPath();
+        ctx.arc(center, center, radius, 0, Math.PI * 2);
+        ctx.lineWidth = 4;
+        ctx.strokeStyle = ringColor;
+        ctx.stroke();
+
+        const imageData = ctx.getImageData(0, 0, size, size);
         if (!map.hasImage(id)) {
-          map.addImage(id, img);
+          map.addImage(id, imageData, { pixelRatio: 2 });
         }
-      } catch (_) {}
+      } catch (e) {
+        console.warn(`Failed framing map image ${id}:`, e);
+      }
       resolve();
     };
     img.onerror = () => resolve();
-    img.src = svgToDataUrl(svgString);
+    img.src = imageUrl;
   });
 }
-
-// Custom SVG Logo for Railway Crossing / Phatak Gate
-const PHATAK_GATE_SVG = `
-<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
-  <circle cx="32" cy="32" r="28" fill="#ffffff" stroke="#d97706" stroke-width="5"/>
-  <rect x="13" y="27" width="38" height="8" rx="3" fill="#ef4444"/>
-  <rect x="20" y="27" width="6" height="8" fill="#ffffff"/>
-  <rect x="33" y="27" width="6" height="8" fill="#ffffff"/>
-  <rect x="17" y="18" width="5" height="28" rx="2" fill="#1e293b"/>
-  <rect x="42" y="18" width="5" height="28" rx="2" fill="#1e293b"/>
-  <path d="M22 44 L42 44" stroke="#334155" stroke-width="3" stroke-linecap="round"/>
-</svg>`;
-
-// Custom SVG Logo for Railway Station
-const STATION_ICON_SVG = `
-<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
-  <rect x="6" y="6" width="52" height="52" rx="14" fill="#0f172a" stroke="#38bdf8" stroke-width="4"/>
-  <path d="M16 44 V26 L32 16 L48 26 V44 Z" fill="#ffffff"/>
-  <rect x="27" y="32" width="10" height="12" rx="2" fill="#0284c7"/>
-  <rect x="20" y="26" width="5" height="5" rx="1" fill="#0284c7"/>
-  <rect x="39" y="26" width="5" height="5" rx="1" fill="#0284c7"/>
-  <rect x="14" y="45" width="36" height="4" rx="2" fill="#38bdf8"/>
-</svg>`;
 
 export class AdminRailwayMapController {
   constructor(options = {}) {
@@ -70,25 +82,22 @@ export class AdminRailwayMapController {
     this.map = null;
     this.mapInitialized = false;
 
-    // Default to TomTom Light Mode ('main')
-    this.mapStyle = 'main';
+    this.mapStyle = 'voyager'; // 'voyager' (Google-style street) | 'main' (TomTom Light) | 'night' (TomTom Dark)
     this.selectedCity = 'Ludhiana';
-    this.pollIntervalSec = 5;
+    this.pollIntervalSec = 2;
     this.isPaused = false;
     this.showTraffic = true;
     this.showLandmarks = true;
     this.showCrossings = true;
-    this.showRawGps = false;
 
-    this.punjabNetwork = null; // All 1005 tracks, 339 stations, 1851 crossings
+    this.punjabNetwork = null;
     this.topology = null;
     this.latestTrains = [];
     this.latestCrowd = [];
     this.selectedTrainNumber = null;
 
-    // Smooth marker interpolation state for trains
+    // Continuous 60fps linear time-based interpolation per train
     this.trainMarkers = new Map();
-    this.rawGpsMarkers = new Map();
     this.landmarkMarkers = [];
     this.animFrameId = null;
 
@@ -103,7 +112,7 @@ export class AdminRailwayMapController {
   async init() {
     if (this.mapInitialized) {
       if (this.map) {
-        setTimeout(() => this.map.resize(), 60);
+        setTimeout(() => this.map.resize(), 80);
       }
       return;
     }
@@ -154,8 +163,8 @@ export class AdminRailwayMapController {
     try {
       const cfg = await this._fetchJson('/apis/admin/map/config');
       this.selectedCity = cfg.default_city || 'Ludhiana';
-      this.pollIntervalSec = cfg.poll_interval_seconds || 5;
-      this.mapStyle = cfg.default_style || 'main';
+      this.pollIntervalSec = cfg.poll_interval_seconds || 2;
+      this.mapStyle = cfg.default_style || 'voyager';
 
       const citySelect = document.getElementById('mapCitySelect');
       if (citySelect && Array.isArray(cfg.available_cities)) {
@@ -200,7 +209,7 @@ export class AdminRailwayMapController {
     if (!container) return;
 
     if (typeof maplibregl === 'undefined') {
-      this._showBanner('error', 'TomTom Map renderer failed to load (check CDN connectivity).');
+      this._showBanner('error', 'Map renderer failed to load (check CDN connectivity).');
       return;
     }
 
@@ -209,9 +218,9 @@ export class AdminRailwayMapController {
     // Strict 12:00 Overhead Nadir Camera (pitch: 0, bearing: 0, tilt locked)
     this.map = new maplibregl.Map({
       container: 'tomtomRailwayMap',
-      style: this._buildTomTomStyle(this.mapStyle),
+      style: this._buildMapStyle(this.mapStyle),
       center: [75.84938, 30.91225],
-      zoom: 12.2,
+      zoom: 12.6,
       pitch: 0,
       bearing: 0,
       minPitch: 0,
@@ -254,7 +263,7 @@ export class AdminRailwayMapController {
       } else if (msg.includes('503')) {
         this._renderTomTomHealthBanner('missing_key', 'TOMTOM_API_KEY not configured on server. Railway corridor overlay active.');
       } else if (e?.sourceId === 'tomtom-raster-tiles') {
-        this._renderTomTomHealthBanner('error', 'TomTom map tiles unavailable — displaying railway corridor overlay.');
+        this._renderTomTomHealthBanner('error', 'TomTom map tiles unavailable — displaying street & railway overlay.');
       }
     });
   }
@@ -262,21 +271,33 @@ export class AdminRailwayMapController {
   async _registerMapIcons() {
     if (!this.map) return;
     await Promise.all([
-      loadSvgImage(this.map, 'phatak-gate-icon', PHATAK_GATE_SVG),
-      loadSvgImage(this.map, 'railway-station-icon', STATION_ICON_SVG),
+      loadFramedCircularPhoto(this.map, 'phatak-photo-icon', '/static/images/phatak_gate.png', '#f59e0b', 88),
+      loadFramedCircularPhoto(this.map, 'station-photo-icon', '/static/images/old_station.png', '#0284c7', 96),
     ]);
   }
 
-  _buildTomTomStyle(styleName = 'main') {
+  _buildMapStyle(styleName = 'voyager') {
     const isDark = styleName === 'night';
+    const baseTiles =
+      styleName === 'voyager'
+        ? [
+            'https://a.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}@2x.png',
+            'https://b.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}@2x.png',
+            'https://c.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}@2x.png',
+          ]
+        : [`/apis/admin/map/tiles/${styleName}/{z}/{x}/{y}.png`];
+
     return {
       version: 8,
       sources: {
-        'tomtom-raster-tiles': {
+        'base-map-tiles': {
           type: 'raster',
-          tiles: [`/apis/admin/map/tiles/${styleName}/{z}/{x}/{y}.png`],
+          tiles: baseTiles,
           tileSize: 256,
-          attribution: '© TomTom Maps & Traffic • © OpenStreetMap Railway Contributors',
+          attribution:
+            styleName === 'voyager'
+              ? '© OpenStreetMap • © CARTO • Live Traffic © TomTom'
+              : '© TomTom Maps & Traffic • © OpenStreetMap',
         },
         'tomtom-traffic-flow': {
           type: 'raster',
@@ -289,13 +310,13 @@ export class AdminRailwayMapController {
           id: 'map-fallback-bg',
           type: 'background',
           paint: {
-            'background-color': isDark ? '#0b1220' : '#f1f5f9',
+            'background-color': isDark ? '#0b1220' : '#f8fafc',
           },
         },
         {
-          id: 'tomtom-tiles-layer',
+          id: 'base-tiles-layer',
           type: 'raster',
-          source: 'tomtom-raster-tiles',
+          source: 'base-map-tiles',
           minzoom: 0,
           maxzoom: 20,
         },
@@ -309,7 +330,7 @@ export class AdminRailwayMapController {
             visibility: this.showTraffic ? 'visible' : 'none',
           },
           paint: {
-            'raster-opacity': 0.9,
+            'raster-opacity': 0.92,
           },
         },
       ],
@@ -320,7 +341,7 @@ export class AdminRailwayMapController {
     if (!this.map) return;
     const isDark = this.mapStyle === 'night';
 
-    // 1. Unbroken Full Punjab Railway Track Network (tolerance: 0 preserves unbroken lines on zoom out!)
+    // 1. Unbroken Full Punjab Railway Track Network
     if (!this.map.getSource('railway-tracks')) {
       this.map.addSource('railway-tracks', {
         type: 'geojson',
@@ -332,14 +353,11 @@ export class AdminRailwayMapController {
         type: 'line',
         source: 'railway-tracks',
         minzoom: 0,
-        layout: {
-          'line-cap': 'round',
-          'line-join': 'round',
-        },
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
         paint: {
           'line-color': isDark ? '#020617' : '#0f172a',
-          'line-width': ['interpolate', ['linear'], ['zoom'], 6, 3.2, 10, 4.5, 14, 6.5],
-          'line-opacity': 0.85,
+          'line-width': ['interpolate', ['linear'], ['zoom'], 6, 3.4, 10, 4.8, 14, 6.8],
+          'line-opacity': 0.88,
         },
       });
       this.map.addLayer({
@@ -347,31 +365,24 @@ export class AdminRailwayMapController {
         type: 'line',
         source: 'railway-tracks',
         minzoom: 0,
-        layout: {
-          'line-cap': 'round',
-          'line-join': 'round',
-        },
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
         paint: {
           'line-color': isDark ? '#38bdf8' : '#2563eb',
-          'line-width': ['interpolate', ['linear'], ['zoom'], 6, 1.8, 10, 2.6, 14, 4.0],
-          'line-opacity': 0.95,
+          'line-width': ['interpolate', ['linear'], ['zoom'], 6, 1.9, 10, 2.8, 14, 4.2],
+          'line-opacity': 0.96,
         },
       });
-      // Subtle railway sleeper dashes on zoom >= 11
       this.map.addLayer({
         id: 'railway-tracks-ties',
         type: 'line',
         source: 'railway-tracks',
         minzoom: 11,
-        layout: {
-          'line-cap': 'butt',
-          'line-join': 'round',
-        },
+        layout: { 'line-cap': 'butt', 'line-join': 'round' },
         paint: {
           'line-color': '#ffffff',
-          'line-width': ['interpolate', ['linear'], ['zoom'], 11, 1.2, 14, 2.0],
+          'line-width': ['interpolate', ['linear'], ['zoom'], 11, 1.3, 14, 2.2],
           'line-dasharray': [1.5, 2.5],
-          'line-opacity': 0.75,
+          'line-opacity': 0.78,
         },
       });
     }
@@ -390,13 +401,13 @@ export class AdminRailwayMapController {
         layout: { 'line-cap': 'round', 'line-join': 'round' },
         paint: {
           'line-color': '#f59e0b',
-          'line-width': 5,
-          'line-opacity': 0.95,
+          'line-width': 5.5,
+          'line-opacity': 0.92,
         },
       });
     }
 
-    // 3. Station Crowd Radius Halos (Green / Yellow / Red / Gray)
+    // 3. TomTom Crowd & Traffic Circles Around Stations (unchanged clean rings)
     if (!this.map.getSource('station-crowd-halos')) {
       this.map.addSource('station-crowd-halos', {
         type: 'geojson',
@@ -407,9 +418,9 @@ export class AdminRailwayMapController {
         type: 'circle',
         source: 'station-crowd-halos',
         paint: {
-          'circle-radius': ['interpolate', ['linear'], ['zoom'], 8, 12, 12, 26, 16, 44],
+          'circle-radius': ['interpolate', ['linear'], ['zoom'], 8, 14, 12, 28, 16, 46],
           'circle-color': ['get', 'color_hex'],
-          'circle-opacity': 0.25,
+          'circle-opacity': 0.24,
           'circle-stroke-width': 2.5,
           'circle-stroke-color': ['get', 'color_hex'],
           'circle-stroke-opacity': 0.9,
@@ -417,7 +428,7 @@ export class AdminRailwayMapController {
       });
     }
 
-    // 4. All Punjab Level Crossings (Phataks) GPU Symbol Layer with Gate Logo
+    // 4. All Punjab Level Crossings (Phataks) with Real Photo Icon & Short Single-Line Name
     if (!this.map.getSource('punjab-crossings')) {
       this.map.addSource('punjab-crossings', {
         type: 'geojson',
@@ -427,20 +438,23 @@ export class AdminRailwayMapController {
         id: 'punjab-crossings-layer',
         type: 'symbol',
         source: 'punjab-crossings',
-        minzoom: 9.5,
+        minzoom: 9.2,
         layout: {
-          'icon-image': 'phatak-gate-icon',
-          'icon-size': ['interpolate', ['linear'], ['zoom'], 9.5, 0.32, 12, 0.45, 15, 0.6],
+          'icon-image': 'phatak-photo-icon',
+          'icon-size': ['interpolate', ['linear'], ['zoom'], 9.2, 0.52, 12, 0.78, 15, 0.98],
           'icon-allow-overlap': true,
-          'text-field': ['step', ['zoom'], '', 12.8, ['get', 'official_lc_no']],
-          'text-size': 10,
-          'text-offset': [0, 1.5],
+          'text-field': ['step', ['zoom'], '', 10.6, ['get', 'short_name']],
+          'text-size': 10.5,
+          'text-max-width': 32, // Single horizontal line — never wraps!
+          'text-offset': [0, 1.85],
           'text-anchor': 'top',
+          'text-optional': true,
+          'text-font': ['Open Sans Bold', 'Arial Unicode MS Bold'],
         },
         paint: {
-          'text-color': isDark ? '#fde68a' : '#9a3412',
+          'text-color': isDark ? '#fde68a' : '#7c2d12',
           'text-halo-color': isDark ? '#0f172a' : '#ffffff',
-          'text-halo-width': 1.5,
+          'text-halo-width': 2.2,
         },
       });
 
@@ -452,11 +466,16 @@ export class AdminRailwayMapController {
         this._openPopup(
           coords,
           `
-            <div class="text-xs text-slate-900 space-y-1 max-w-[230px]">
-              <div class="font-extrabold text-amber-700">🚧 ${this._escapeHtml(p.local_name || 'Railway Phatak')}</div>
-              <div class="text-[11px] text-slate-600">${this._escapeHtml(p.official_lc_no || '')} • ${this._escapeHtml(p.city || '')}</div>
+            <div class="text-xs text-slate-900 space-y-1.5 max-w-[235px]">
+              <div class="flex items-center space-x-2">
+                <img src="/static/images/phatak_gate.png" class="w-10 h-10 rounded-lg object-cover border border-amber-500 shrink-0" />
+                <div>
+                  <div class="font-extrabold text-amber-800 leading-tight">${this._escapeHtml(p.local_name || p.short_name)}</div>
+                  <div class="text-[10px] text-slate-600">${this._escapeHtml(p.official_lc_no || '')} • ${this._escapeHtml(p.city || '')}</div>
+                </div>
+              </div>
               <div class="text-[11px]"><span class="font-semibold">Gate Type:</span> ${this._escapeHtml(p.status || 'Manned')}</div>
-              <div class="text-[10px] text-emerald-700 font-semibold">Live TomTom Traffic Flow displayed on adjoining roads</div>
+              <div class="text-[10px] text-emerald-700 font-semibold">Live TomTom Traffic Flow visible on roads</div>
             </div>
           `
         );
@@ -465,7 +484,7 @@ export class AdminRailwayMapController {
       this.map.on('mouseleave', 'punjab-crossings-layer', () => { this.map.getCanvas().style.cursor = ''; });
     }
 
-    // 5. All Punjab Railway Stations GPU Symbol Layer with Station Logo
+    // 5. All Punjab Railway Stations with Old Heritage Station Photo Icon
     if (!this.map.getSource('punjab-stations')) {
       this.map.addSource('punjab-stations', {
         type: 'geojson',
@@ -477,19 +496,20 @@ export class AdminRailwayMapController {
         source: 'punjab-stations',
         minzoom: 6.5,
         layout: {
-          'icon-image': 'railway-station-icon',
-          'icon-size': ['interpolate', ['linear'], ['zoom'], 7, 0.35, 11, 0.5, 14, 0.65],
+          'icon-image': 'station-photo-icon',
+          'icon-size': ['interpolate', ['linear'], ['zoom'], 7, 0.52, 11, 0.78, 14, 1.0],
           'icon-allow-overlap': true,
-          'text-field': ['step', ['zoom'], ['get', 'code'], 11.5, ['concat', ['get', 'name'], ' (', ['get', 'code'], ')']],
+          'text-field': ['step', ['zoom'], ['get', 'code'], 11.2, ['concat', ['get', 'name'], ' (', ['get', 'code'], ')']],
           'text-size': ['interpolate', ['linear'], ['zoom'], 7, 10, 12, 11.5],
-          'text-offset': [0, 1.55],
+          'text-max-width': 28,
+          'text-offset': [0, 1.95],
           'text-anchor': 'top',
           'text-font': ['Open Sans Bold', 'Arial Unicode MS Bold'],
         },
         paint: {
           'text-color': isDark ? '#e0f2fe' : '#0f172a',
           'text-halo-color': isDark ? '#0f172a' : '#ffffff',
-          'text-halo-width': 2,
+          'text-halo-width': 2.2,
         },
       });
 
@@ -506,9 +526,14 @@ export class AdminRailwayMapController {
         this._openPopup(
           coords,
           `
-            <div class="text-xs text-slate-900 space-y-1 max-w-[230px]">
-              <div class="font-extrabold text-blue-700">🚉 ${this._escapeHtml(p.name)} (${this._escapeHtml(p.code)})</div>
-              <div class="text-[11px] text-slate-600">${this._escapeHtml(p.city)} • ${p.platforms || 2} Platforms</div>
+            <div class="text-xs text-slate-900 space-y-1.5 max-w-[240px]">
+              <div class="flex items-center space-x-2">
+                <img src="/static/images/old_station.png" class="w-10 h-10 rounded-lg object-cover border border-sky-500 shrink-0" />
+                <div>
+                  <div class="font-extrabold text-sky-800 leading-tight">${this._escapeHtml(p.name)} (${this._escapeHtml(p.code)})</div>
+                  <div class="text-[10px] text-slate-600">${this._escapeHtml(p.city)} • ${p.platforms || 2} Platforms</div>
+                </div>
+              </div>
               <div class="text-[10px] text-slate-500">${this._escapeHtml(p.railway_line || '')}</div>
               ${crowdHtml}
             </div>
@@ -562,6 +587,7 @@ export class AdminRailwayMapController {
         properties: {
           id: c.id,
           local_name: c.local_name,
+          short_name: c.short_name || c.official_lc_no || 'Phatak',
           official_lc_no: c.official_lc_no || 'LC',
           city: c.city,
           status: c.status,
@@ -791,7 +817,10 @@ export class AdminRailwayMapController {
   _syncTrainMarkers(trains) {
     if (!this.map) return;
 
+    const nowMs = performance.now();
+    const glideDurationMs = Math.max(1200, this.pollIntervalSec * 1000 * 1.05);
     const activeIds = new Set();
+
     for (const tr of trains) {
       activeIds.add(tr.trainNumber);
       const pos = tr.trackLocation || tr.filteredLocation;
@@ -804,7 +833,7 @@ export class AdminRailwayMapController {
       if (!entry) {
         const el = document.createElement('div');
         el.className = 'cursor-pointer select-none';
-        el.innerHTML = this._buildSmallTrainIconHtml(tr, isSelected);
+        el.innerHTML = this._buildTrainPhotoMarkerHtml(tr, isSelected);
         el.addEventListener('click', (e) => {
           e.stopPropagation();
           this.selectTrain(tr.trainNumber, false);
@@ -818,33 +847,22 @@ export class AdminRailwayMapController {
         entry = {
           marker,
           el,
+          train: tr,
+          startLngLat: [...lngLat],
           currentLngLat: [...lngLat],
           targetLngLat: [...lngLat],
-          bearing: tr.bearingDeg,
+          startTimeMs: nowMs,
+          durationMs: glideDurationMs,
         };
         this.trainMarkers.set(tr.trainNumber, entry);
       } else {
+        // Set start = where marker smoothly is RIGHT NOW, and glide evenly over full poll window!
+        entry.startLngLat = [...entry.currentLngLat];
         entry.targetLngLat = [...lngLat];
-        entry.bearing = tr.bearingDeg;
-        entry.el.innerHTML = this._buildSmallTrainIconHtml(tr, isSelected);
-      }
-
-      if (this.showRawGps && tr.rawLocation) {
-        const rawLngLat = [tr.rawLocation.longitude, tr.rawLocation.latitude];
-        let rawEntry = this.rawGpsMarkers.get(tr.trainNumber);
-        if (!rawEntry) {
-          const rawEl = document.createElement('div');
-          rawEl.innerHTML = `<div class="w-2 h-2 rounded-full bg-rose-500 border border-white shadow"></div>`;
-          const rawMarker = new maplibregl.Marker({ element: rawEl, anchor: 'center' })
-            .setLngLat(rawLngLat)
-            .addTo(this.map);
-          this.rawGpsMarkers.set(tr.trainNumber, rawMarker);
-        } else {
-          rawEntry.setLngLat(rawLngLat);
-        }
-      } else if (this.rawGpsMarkers.has(tr.trainNumber)) {
-        this.rawGpsMarkers.get(tr.trainNumber).remove();
-        this.rawGpsMarkers.delete(tr.trainNumber);
+        entry.startTimeMs = nowMs;
+        entry.durationMs = glideDurationMs;
+        entry.train = tr;
+        entry.el.innerHTML = this._buildTrainPhotoMarkerHtml(tr, isSelected);
       }
     }
 
@@ -854,28 +872,27 @@ export class AdminRailwayMapController {
         this.trainMarkers.delete(id);
       }
     }
-    for (const [id, rawMarker] of this.rawGpsMarkers.entries()) {
-      if (!activeIds.has(id)) {
-        rawMarker.remove();
-        this.rawGpsMarkers.delete(id);
-      }
-    }
   }
 
-  _buildSmallTrainIconHtml(tr, isSelected) {
-    const ring = isSelected ? 'ring-2 ring-amber-400 scale-110' : '';
-    const fill = tr.locationUncertain ? '#d97706' : '#dc2626';
+  _buildTrainPhotoMarkerHtml(tr, isSelected) {
+    const ring = isSelected ? 'ring-2 ring-amber-400 scale-105' : '';
     const rot = Math.round(tr.bearingDeg || 0);
 
-    // Compact locomotive SVG icon aligned with track direction + small badge
     return `
       <div class="flex flex-col items-center">
-        <div class="w-7 h-7 rounded-full bg-white border-2 border-slate-900 shadow-lg flex items-center justify-center ${ring}" style="transform: rotate(${rot}deg);" title="#${this._escapeHtml(tr.trainNumber)} ${this._escapeHtml(tr.trainName)}">
-          <svg class="w-4 h-4" viewBox="0 0 24 24" fill="${fill}">
-            <path d="M12 2L17 7V19C17 20.1 16.1 21 15 21H9C7.9 21 7 20.1 7 19V7L12 2ZM9.5 9V13H14.5V9H9.5ZM10 17.5C10.8 17.5 11.5 16.8 11.5 16C11.5 15.2 10.8 14.5 10 14.5C9.2 14.5 8.5 15.2 8.5 16C8.5 16.8 9.2 17.5 10 17.5ZM14 17.5C14.8 17.5 15.5 16.8 15.5 16C15.5 15.2 14.8 14.5 14 14.5C13.2 14.5 12.5 15.2 12.5 16C12.5 16.8 13.2 17.5 14 17.5Z"/>
-          </svg>
+        <div class="relative flex items-center justify-center ${ring}">
+          <!-- Rotating Direction Arrow Ring around upright Train Photo -->
+          <div class="w-10 h-10 rounded-full flex items-start justify-center pointer-events-none" style="transform: rotate(${rot}deg);">
+            <div class="w-0 h-0 border-l-[5px] border-l-transparent border-r-[5px] border-r-transparent border-b-[7px] border-b-red-600 -mt-1"></div>
+          </div>
+          <!-- Photorealistic Train Photo Thumbnail (stays upright) -->
+          <img
+            src="/static/images/indian_train.png"
+            alt="Train ${this._escapeHtml(tr.trainNumber)}"
+            class="absolute w-8 h-8 rounded-full object-cover border-2 border-white shadow-lg"
+          />
         </div>
-        <span class="mt-0.5 px-1.5 py-0.5 rounded bg-slate-900/90 text-white font-mono font-bold text-[9px] shadow whitespace-nowrap">
+        <span class="mt-0.5 px-1.5 py-0.5 rounded bg-slate-900/95 text-white font-mono font-bold text-[9px] shadow whitespace-nowrap">
           🚆 ${this._escapeHtml(tr.trainNumber)} • ${Math.round(tr.speedKmh)} km/h
         </span>
       </div>
@@ -885,9 +902,14 @@ export class AdminRailwayMapController {
   _openTrainPopup(tr, lngLat) {
     const pos = tr.trackLocation || tr.filteredLocation;
     const html = `
-      <div class="text-xs text-slate-900 space-y-1 max-w-[240px]">
-        <div class="font-extrabold text-red-700">🚆 #${this._escapeHtml(tr.trainNumber)} • ${this._escapeHtml(tr.trainName)}</div>
-        <div class="text-[11px]"><span class="font-semibold">Status:</span> ${this._escapeHtml(tr.routeStatus)}</div>
+      <div class="text-xs text-slate-900 space-y-1.5 max-w-[245px]">
+        <div class="flex items-center space-x-2">
+          <img src="/static/images/indian_train.png" class="w-10 h-10 rounded-lg object-cover border border-red-500 shrink-0" />
+          <div>
+            <div class="font-extrabold text-red-700 leading-tight">#${this._escapeHtml(tr.trainNumber)} • ${this._escapeHtml(tr.trainName)}</div>
+            <div class="text-[10px] font-semibold text-slate-600">${this._escapeHtml(tr.routeStatus)}</div>
+          </div>
+        </div>
         <div class="text-[11px]"><span class="font-semibold">Speed / Dir:</span> ${tr.speedKmh} km/h • ${this._escapeHtml(tr.directionLabel)}</div>
         <div class="text-[11px]"><span class="font-semibold">Nearest:</span> ${this._escapeHtml(tr.currentStation)}</div>
         <div class="text-[11px]"><span class="font-semibold">Next:</span> ${this._escapeHtml(tr.nextStation)}</div>
@@ -910,16 +932,15 @@ export class AdminRailwayMapController {
   }
 
   _startAnimationLoop() {
-    const step = () => {
+    const step = (nowMs) => {
       for (const entry of this.trainMarkers.values()) {
-        const cur = entry.currentLngLat;
-        const tgt = entry.targetLngLat;
-        const dx = tgt[0] - cur[0];
-        const dy = tgt[1] - cur[1];
-        if (Math.abs(dx) > 1e-7 || Math.abs(dy) > 1e-7) {
-          cur[0] += dx * 0.16;
-          cur[1] += dy * 0.16;
-          entry.marker.setLngLat(cur);
+        const t = Math.min(1.0, Math.max(0.0, (nowMs - entry.startTimeMs) / Math.max(1, entry.durationMs)));
+        const lng = entry.startLngLat[0] + (entry.targetLngLat[0] - entry.startLngLat[0]) * t;
+        const lat = entry.startLngLat[1] + (entry.targetLngLat[1] - entry.startLngLat[1]) * t;
+        if (Math.abs(lng - entry.currentLngLat[0]) > 1e-8 || Math.abs(lat - entry.currentLngLat[1]) > 1e-8) {
+          entry.currentLngLat[0] = lng;
+          entry.currentLngLat[1] = lat;
+          entry.marker.setLngLat(entry.currentLngLat);
         }
       }
       this.animFrameId = requestAnimationFrame(step);
@@ -1032,9 +1053,13 @@ export class AdminRailwayMapController {
   }
 
   setMapStyle(styleName) {
-    this.mapStyle = styleName === 'night' ? 'night' : 'main';
+    if (styleName === 'night' || styleName === 'main' || styleName === 'voyager') {
+      this.mapStyle = styleName;
+    } else {
+      this.mapStyle = 'voyager';
+    }
     if (!this.map) return;
-    this.map.setStyle(this._buildTomTomStyle(this.mapStyle));
+    this.map.setStyle(this._buildMapStyle(this.mapStyle));
     this.map.once('styledata', async () => {
       await this._registerMapIcons();
       this._setupGeoJsonLayers();
@@ -1070,7 +1095,7 @@ export class AdminRailwayMapController {
     });
 
     document.getElementById('mapIntervalSelect')?.addEventListener('change', (e) => {
-      this.pollIntervalSec = Math.max(2, parseInt(e.target.value, 10) || 5);
+      this.pollIntervalSec = Math.max(2, parseInt(e.target.value, 10) || 2);
       if (this.ws && this.ws.readyState === WebSocket.OPEN) {
         this.ws.send(JSON.stringify({ action: 'set_interval', interval: this.pollIntervalSec }));
       }
@@ -1103,22 +1128,20 @@ export class AdminRailwayMapController {
   _clearTrainMarkers() {
     for (const entry of this.trainMarkers.values()) entry.marker.remove();
     this.trainMarkers.clear();
-    for (const m of this.rawGpsMarkers.values()) m.remove();
-    this.rawGpsMarkers.clear();
   }
 
   _renderTomTomHealthBanner(status, message) {
     const el = document.getElementById('tomtomKeyStatusBadge');
     if (el) {
       if (status === 'ok') {
-        el.textContent = 'TomTom Light + Traffic: Active';
-        el.className = 'px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-[11px] font-bold';
+        el.textContent = 'TomTom Traffic: Active';
+        el.className = 'px-2 py-1 rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-[11px] font-bold';
       } else if (status === 'missing_key') {
-        el.textContent = 'TomTom Key Missing (Overlay Active)';
-        el.className = 'px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[11px] font-bold';
+        el.textContent = 'TomTom Key Missing';
+        el.className = 'px-2 py-1 rounded-lg bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[11px] font-bold';
       } else {
-        el.textContent = 'TomTom Tile Error (Overlay Active)';
-        el.className = 'px-2.5 py-1 rounded-lg bg-rose-500/15 text-rose-300 border border-rose-500/30 text-[11px] font-bold';
+        el.textContent = 'TomTom Traffic Error';
+        el.className = 'px-2 py-1 rounded-lg bg-rose-500/15 text-rose-300 border border-rose-500/30 text-[11px] font-bold';
       }
     }
     if (status !== 'ok' && message) {
@@ -1138,7 +1161,7 @@ export class AdminRailwayMapController {
       state === 'live'
         ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
         : 'bg-amber-500/15 text-amber-300 border-amber-500/30';
-    pill.className = `inline-flex items-center space-x-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-bold ${color}`;
+    pill.className = `inline-flex items-center space-x-1.5 px-2 py-1 rounded-lg border text-[11px] font-bold ${color}`;
     pill.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-current ${state === 'live' ? 'animate-pulse' : ''}"></span><span>${this._escapeHtml(text)}</span>`;
   }
 

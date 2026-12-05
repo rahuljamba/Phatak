@@ -2,9 +2,9 @@
  * Admin Crossing Map Controller (Full-Screen Overhead View)
  *
  * Features:
- * - Google-Style Crisp Street Map ('voyager') + TomTom Light ('main') + TomTom Dark ('night')
+ * - Google Maps + TomTom Live Traffic ('google') PLUS Crisp Street ('voyager'), TomTom Light ('main') & Dark ('night')
  * - TomTom Live Road Traffic Flow ('relative0') & Station Crowd Halos
- * - Strictly 12:00 Overhead Top-Down Camera (pitch = 0, bearing = 0, locked)
+ * - Strictly 12:00 Overhead Top-Down Camera (pitch/tilt = 0, bearing/heading = 0, locked)
  * - Unbroken Full Punjab Railway Track Network (all 1,005 tracks)
  * - Real Framed Photo Icons for Phataks (/static/images/phatak_gate.png),
  *   Older Heritage Railway Stations (/static/images/old_station.png),
@@ -14,6 +14,7 @@
  */
 
 import { TrainStateManager } from './railway/trainStateManager.js';
+import { GoogleTomTomMapEngine } from './googleTomTomMap.js';
 
 function loadFramedCircularPhoto(map, id, imageUrl, ringColor = '#ffffff', size = 84) {
   return new Promise((resolve) => {
@@ -80,9 +81,15 @@ export class AdminRailwayMapController {
 
     this.stateManager = new TrainStateManager();
     this.map = null;
+    this.googleEngine = null;
+    this.activeEngine = 'maplibre'; // 'google' | 'maplibre'
     this.mapInitialized = false;
 
-    this.mapStyle = 'voyager'; // 'voyager' (Google-style street) | 'main' (TomTom Light) | 'night' (TomTom Dark)
+    this.googleMapsApiKey = '';
+    this.googleMapsConfigured = false;
+    this.googleAlertMessage = null;
+
+    this.mapStyle = 'voyager'; // 'google' | 'voyager' | 'main' | 'night'
     this.selectedCity = 'Ludhiana';
     this.pollIntervalSec = 2;
     this.isPaused = false;
@@ -111,16 +118,14 @@ export class AdminRailwayMapController {
 
   async init() {
     if (this.mapInitialized) {
-      if (this.map) {
-        setTimeout(() => this.map.resize(), 80);
-      }
+      this.resize();
       return;
     }
 
     this.mapInitialized = true;
     this._bindToolbarEvents();
     await this._loadConfig();
-    this._initMapLibre();
+    await this._initActiveEngine();
 
     await Promise.all([
       this._loadFullPunjabNetwork(),
@@ -139,6 +144,43 @@ export class AdminRailwayMapController {
     if (this.wsReconnectTimer) clearTimeout(this.wsReconnectTimer);
     if (this.pollFallbackTimer) clearInterval(this.pollFallbackTimer);
     if (this.animFrameId) cancelAnimationFrame(this.animFrameId);
+    if (this.googleEngine) {
+      this.googleEngine.destroy();
+      this.googleEngine = null;
+    }
+    if (this.map) {
+      this._clearTrainMarkers();
+      for (const m of this.landmarkMarkers) m.remove();
+      this.landmarkMarkers = [];
+      try { this.map.remove(); } catch (_) {}
+      this.map = null;
+    }
+  }
+
+  zoomIn() {
+    if (this.activeEngine === 'google') {
+      this.googleEngine?.zoomIn();
+    } else {
+      this.map?.zoomIn();
+    }
+  }
+
+  zoomOut() {
+    if (this.activeEngine === 'google') {
+      this.googleEngine?.zoomOut();
+    } else {
+      this.map?.zoomOut();
+    }
+  }
+
+  resize() {
+    setTimeout(() => {
+      if (this.activeEngine === 'google') {
+        this.googleEngine?.resize();
+      } else if (this.map) {
+        this.map.resize();
+      }
+    }, 80);
   }
 
   _authHeaders() {
@@ -164,7 +206,9 @@ export class AdminRailwayMapController {
       const cfg = await this._fetchJson('/apis/admin/map/config');
       this.selectedCity = cfg.default_city || 'Ludhiana';
       this.pollIntervalSec = cfg.poll_interval_seconds || 2;
-      this.mapStyle = cfg.default_style || 'voyager';
+      this.googleMapsApiKey = (cfg.google_maps_api_key || '').trim();
+      this.googleMapsConfigured = Boolean(cfg.google_maps_configured && this.googleMapsApiKey);
+      this.mapStyle = cfg.default_style || (this.googleMapsConfigured ? 'google' : 'voyager');
 
       const citySelect = document.getElementById('mapCitySelect');
       if (citySelect && Array.isArray(cfg.available_cities)) {
@@ -186,11 +230,122 @@ export class AdminRailwayMapController {
     }
   }
 
+  async _initActiveEngine() {
+    if (this.mapStyle === 'google') {
+      if (!this.googleMapsConfigured) {
+        this._fallbackFromGoogleFailure(
+          'GOOGLE_MAPS_API_KEY not configured on server (or Maps JavaScript API not enabled). Showing Crisp Street + TomTom Traffic.',
+          false
+        );
+        return;
+      }
+      const ok = await this._initGoogleEngine();
+      if (ok) return;
+    }
+    this._initMapLibre();
+  }
+
+  async _initGoogleEngine() {
+    this._teardownMapLibre();
+    const container = document.getElementById('tomtomRailwayMap');
+    if (container) container.innerHTML = '';
+
+    const center = this.topology?.center || { latitude: 30.91225, longitude: 75.84938 };
+    this.activeEngine = 'google';
+    this.googleEngine = new GoogleTomTomMapEngine('tomtomRailwayMap', {
+      getToken: () => this.getToken(),
+      showTraffic: this.showTraffic,
+      showCrossings: this.showCrossings,
+      showLandmarks: this.showLandmarks,
+      onSelectTrain: (tr, lat, lng) => {
+        this.selectTrain(tr.trainNumber, false);
+        if (lat != null && lng != null) {
+          this.googleEngine?.openTrainInfoPopup?.(tr, lat, lng);
+        }
+      },
+    });
+
+    try {
+      await this.googleEngine.init(
+        this.googleMapsApiKey,
+        center.latitude,
+        center.longitude,
+        () => {
+          this._fallbackFromGoogleFailure(
+            'Google Maps API key rejected (Maps JavaScript API not activated or restricted). Switched to Crisp Street + TomTom Traffic.'
+          );
+        }
+      );
+      this.googleAlertMessage = null;
+      this._clearWarningBannerIfNoErrors();
+      this._rehydrateActiveEngine();
+      return true;
+    } catch (err) {
+      console.error('Google Maps init failed:', err);
+      this._fallbackFromGoogleFailure(
+        `Google Maps unavailable (${err?.message || 'load failed'}). Switched to Crisp Street + TomTom Traffic.`
+      );
+      return false;
+    }
+  }
+
+  _teardownMapLibre() {
+    this._clearTrainMarkers();
+    for (const m of this.landmarkMarkers) m.remove();
+    this.landmarkMarkers = [];
+    if (this.activePopup) {
+      try { this.activePopup.remove(); } catch (_) {}
+      this.activePopup = null;
+    }
+    if (this.map) {
+      try { this.map.remove(); } catch (_) {}
+      this.map = null;
+    }
+  }
+
+  _teardownGoogleEngine() {
+    if (this.googleEngine) {
+      try { this.googleEngine.destroy(); } catch (_) {}
+      this.googleEngine = null;
+    }
+  }
+
+  _fallbackFromGoogleFailure(message, initMapLibreNow = true) {
+    this._teardownGoogleEngine();
+    this.googleAlertMessage = message;
+    this.mapStyle = 'voyager';
+    this.activeEngine = 'maplibre';
+    const styleSelect = document.getElementById('mapStyleSelect');
+    if (styleSelect) styleSelect.value = 'voyager';
+    this._showBanner('warn', message);
+    if (initMapLibreNow) {
+      this._initMapLibre();
+    }
+  }
+
+  _rehydrateActiveEngine() {
+    if (this.activeEngine === 'google' && this.googleEngine) {
+      if (this.punjabNetwork) this.googleEngine.renderPunjabNetwork(this.punjabNetwork);
+      if (this.topology) this.googleEngine.renderLandmarks(this.topology.landmarks || []);
+      if (this.latestCrowd.length > 0) this.googleEngine.renderCrowdCircles(this.latestCrowd);
+      if (this.latestTrains.length > 0) {
+        this.googleEngine.syncTrains(
+          this.latestTrains,
+          (tr, isSel) => this._buildTrainPhotoMarkerHtml(tr, isSel ?? tr.trainNumber === this.selectedTrainNumber),
+          this.pollIntervalSec
+        );
+      }
+      this._updateSelectedTrainRouteHighlight();
+    }
+  }
+
   async _loadFullPunjabNetwork() {
     try {
       const net = await this._fetchJson('/apis/admin/map/punjab-network');
       this.punjabNetwork = net;
-      if (this.map && this.map.isStyleLoaded()) {
+      if (this.activeEngine === 'google' && this.googleEngine) {
+        this.googleEngine.renderPunjabNetwork(net);
+      } else if (this.map && this.map.isStyleLoaded()) {
         this._renderPunjabNetworkLayers();
       }
       const trkCount = document.getElementById('mapTrackCount');
@@ -205,8 +360,11 @@ export class AdminRailwayMapController {
   }
 
   _initMapLibre() {
+    this._teardownGoogleEngine();
+    this.activeEngine = 'maplibre';
     const container = document.getElementById('tomtomRailwayMap');
     if (!container) return;
+    container.innerHTML = '';
 
     if (typeof maplibregl === 'undefined') {
       this._showBanner('error', 'Map renderer failed to load (check CDN connectivity).');
@@ -253,6 +411,10 @@ export class AdminRailwayMapController {
       }
       if (this.latestCrowd.length > 0) {
         this._renderCrowdLayer(this.latestCrowd);
+      }
+      if (this.latestTrains.length > 0) {
+        this._syncTrainMarkers(this.latestTrains);
+        this._updateSelectedTrainRouteHighlight();
       }
     });
 
@@ -620,7 +782,10 @@ export class AdminRailwayMapController {
         this._clearWarningBannerIfNoErrors();
       }
 
-      if (this.map) {
+      if (this.activeEngine === 'google' && this.googleEngine) {
+        this.googleEngine.flyTo(topo.center.latitude, topo.center.longitude, 12.6);
+        this.googleEngine.renderLandmarks(topo.landmarks || []);
+      } else if (this.map) {
         this.map.flyTo({
           center: [topo.center.longitude, topo.center.latitude],
           zoom: 12.6,
@@ -672,6 +837,10 @@ export class AdminRailwayMapController {
   }
 
   _renderCrowdLayer(crowdItems) {
+    if (this.activeEngine === 'google' && this.googleEngine) {
+      this.googleEngine.renderCrowdCircles(crowdItems || []);
+      return;
+    }
     if (!this.map) return;
     const src = this.map.getSource('station-crowd-halos');
     if (src) {
@@ -815,6 +984,18 @@ export class AdminRailwayMapController {
   }
 
   _syncTrainMarkers(trains) {
+    if (this.activeEngine === 'google' && this.googleEngine) {
+      this.googleEngine.syncTrains(
+        trains,
+        (tr, isSelected) =>
+          this._buildTrainPhotoMarkerHtml(
+            tr,
+            isSelected !== undefined ? isSelected : tr.trainNumber === this.selectedTrainNumber
+          ),
+        this.pollIntervalSec
+      );
+      return;
+    }
     if (!this.map) return;
 
     const nowMs = performance.now();
@@ -933,14 +1114,18 @@ export class AdminRailwayMapController {
 
   _startAnimationLoop() {
     const step = (nowMs) => {
-      for (const entry of this.trainMarkers.values()) {
-        const t = Math.min(1.0, Math.max(0.0, (nowMs - entry.startTimeMs) / Math.max(1, entry.durationMs)));
-        const lng = entry.startLngLat[0] + (entry.targetLngLat[0] - entry.startLngLat[0]) * t;
-        const lat = entry.startLngLat[1] + (entry.targetLngLat[1] - entry.startLngLat[1]) * t;
-        if (Math.abs(lng - entry.currentLngLat[0]) > 1e-8 || Math.abs(lat - entry.currentLngLat[1]) > 1e-8) {
-          entry.currentLngLat[0] = lng;
-          entry.currentLngLat[1] = lat;
-          entry.marker.setLngLat(entry.currentLngLat);
+      if (this.activeEngine === 'google' && this.googleEngine) {
+        this.googleEngine.stepAnimation(nowMs);
+      } else {
+        for (const entry of this.trainMarkers.values()) {
+          const t = Math.min(1.0, Math.max(0.0, (nowMs - entry.startTimeMs) / Math.max(1, entry.durationMs)));
+          const lng = entry.startLngLat[0] + (entry.targetLngLat[0] - entry.startLngLat[0]) * t;
+          const lat = entry.startLngLat[1] + (entry.targetLngLat[1] - entry.startLngLat[1]) * t;
+          if (Math.abs(lng - entry.currentLngLat[0]) > 1e-8 || Math.abs(lat - entry.currentLngLat[1]) > 1e-8) {
+            entry.currentLngLat[0] = lng;
+            entry.currentLngLat[1] = lat;
+            entry.marker.setLngLat(entry.currentLngLat);
+          }
         }
       }
       this.animFrameId = requestAnimationFrame(step);
@@ -949,11 +1134,16 @@ export class AdminRailwayMapController {
   }
 
   _updateSelectedTrainRouteHighlight() {
+    const sel = this.latestTrains.find((t) => t.trainNumber === this.selectedTrainNumber);
+    const coords = sel && Array.isArray(sel.routeCoordinates) && sel.routeCoordinates.length >= 2 ? sel.routeCoordinates : [];
+    if (this.activeEngine === 'google' && this.googleEngine) {
+      this.googleEngine.renderSelectedRoute(coords);
+      return;
+    }
     if (!this.map) return;
     const routeSrc = this.map.getSource('selected-train-route');
-    const sel = this.latestTrains.find((t) => t.trainNumber === this.selectedTrainNumber);
     if (routeSrc) {
-      if (sel && Array.isArray(sel.routeCoordinates) && sel.routeCoordinates.length >= 2) {
+      if (coords.length >= 2) {
         routeSrc.setData({
           type: 'FeatureCollection',
           features: [
@@ -961,7 +1151,7 @@ export class AdminRailwayMapController {
               type: 'Feature',
               geometry: {
                 type: 'LineString',
-                coordinates: sel.routeCoordinates.map(([lat, lon]) => [lon, lat]),
+                coordinates: coords.map(([lat, lon]) => [lon, lat]),
               },
             },
           ],
@@ -1011,13 +1201,19 @@ export class AdminRailwayMapController {
   centerOnSelectedTrain() {
     const tr = this.latestTrains.find((t) => t.trainNumber === this.selectedTrainNumber);
     const pos = tr?.trackLocation || tr?.filteredLocation;
-    if (pos && this.map) {
+    if (!pos) return;
+    if (this.activeEngine === 'google' && this.googleEngine) {
+      this.googleEngine.flyTo(pos.latitude, pos.longitude, 14.2);
+    } else if (this.map) {
       this.map.flyTo({ center: [pos.longitude, pos.latitude], zoom: 14.2, pitch: 0, bearing: 0, speed: 1.4 });
     }
   }
 
   centerOnCity() {
-    if (this.topology?.center && this.map) {
+    if (!this.topology?.center) return;
+    if (this.activeEngine === 'google' && this.googleEngine) {
+      this.googleEngine.flyTo(this.topology.center.latitude, this.topology.center.longitude, 12.6);
+    } else if (this.map) {
       this.map.flyTo({
         center: [this.topology.center.longitude, this.topology.center.latitude],
         zoom: 12.6,
@@ -1029,14 +1225,17 @@ export class AdminRailwayMapController {
   }
 
   zoomFullPunjab() {
-    if (!this.map) return;
-    this.map.flyTo({
-      center: [75.3412, 31.1471],
-      zoom: 7.4,
-      pitch: 0,
-      bearing: 0,
-      speed: 1.3,
-    });
+    if (this.activeEngine === 'google' && this.googleEngine) {
+      this.googleEngine.flyTo(31.1471, 75.3412, 7.4);
+    } else if (this.map) {
+      this.map.flyTo({
+        center: [75.3412, 31.1471],
+        zoom: 7.4,
+        pitch: 0,
+        bearing: 0,
+        speed: 1.3,
+      });
+    }
   }
 
   togglePause() {
@@ -1052,13 +1251,33 @@ export class AdminRailwayMapController {
     }
   }
 
-  setMapStyle(styleName) {
+  async setMapStyle(styleName) {
+    if (styleName === 'google') {
+      this.mapStyle = 'google';
+      if (!this.googleMapsConfigured) {
+        this._fallbackFromGoogleFailure(
+          'GOOGLE_MAPS_API_KEY not configured on server. Add GOOGLE_MAPS_API_KEY (with Maps JavaScript API enabled) in Phatak Env, or using Crisp Street + TomTom Traffic.',
+          this.activeEngine !== 'maplibre' || !this.map
+        );
+        return;
+      }
+      if (this.activeEngine !== 'google' || !this.googleEngine) {
+        await this._initGoogleEngine();
+      }
+      return;
+    }
+
     if (styleName === 'night' || styleName === 'main' || styleName === 'voyager') {
       this.mapStyle = styleName;
     } else {
       this.mapStyle = 'voyager';
     }
-    if (!this.map) return;
+
+    if (this.activeEngine === 'google' || !this.map) {
+      this._initMapLibre();
+      return;
+    }
+
     this.map.setStyle(this._buildMapStyle(this.mapStyle));
     this.map.once('styledata', async () => {
       await this._registerMapIcons();
@@ -1083,10 +1302,14 @@ export class AdminRailwayMapController {
 
     document.getElementById('mapStationJumpSelect')?.addEventListener('change', (e) => {
       const code = e.target.value;
-      if (!code || !this.map) return;
+      if (!code) return;
       const st = (this.topology?.stations || []).find((s) => s.code === code);
       if (st) {
-        this.map.flyTo({ center: [st.longitude, st.latitude], zoom: 14.5, pitch: 0, bearing: 0 });
+        if (this.activeEngine === 'google' && this.googleEngine) {
+          this.googleEngine.flyTo(st.latitude, st.longitude, 14.5);
+        } else if (this.map) {
+          this.map.flyTo({ center: [st.longitude, st.latitude], zoom: 14.5, pitch: 0, bearing: 0 });
+        }
       }
     });
 
@@ -1107,21 +1330,29 @@ export class AdminRailwayMapController {
 
     document.getElementById('mapToggleTraffic')?.addEventListener('change', (e) => {
       this.showTraffic = e.target.checked;
-      if (this.map && this.map.getLayer('tomtom-traffic-layer')) {
+      if (this.activeEngine === 'google' && this.googleEngine) {
+        this.googleEngine.setTrafficVisible(this.showTraffic);
+      } else if (this.map && this.map.getLayer('tomtom-traffic-layer')) {
         this.map.setLayoutProperty('tomtom-traffic-layer', 'visibility', this.showTraffic ? 'visible' : 'none');
       }
     });
 
     document.getElementById('mapToggleCrossings')?.addEventListener('change', (e) => {
       this.showCrossings = e.target.checked;
-      if (this.map && this.map.getLayer('punjab-crossings-layer')) {
+      if (this.activeEngine === 'google' && this.googleEngine) {
+        this.googleEngine.setCrossingsVisible(this.showCrossings);
+      } else if (this.map && this.map.getLayer('punjab-crossings-layer')) {
         this.map.setLayoutProperty('punjab-crossings-layer', 'visibility', this.showCrossings ? 'visible' : 'none');
       }
     });
 
     document.getElementById('mapToggleLandmarks')?.addEventListener('change', (e) => {
       this.showLandmarks = e.target.checked;
-      if (this.topology) this._renderLandmarkMarkers(this.topology.landmarks || []);
+      if (this.activeEngine === 'google' && this.googleEngine) {
+        this.googleEngine.setLandmarksVisible(this.showLandmarks, this.topology?.landmarks || []);
+      } else if (this.topology) {
+        this._renderLandmarkMarkers(this.topology.landmarks || []);
+      }
     });
   }
 
@@ -1178,10 +1409,12 @@ export class AdminRailwayMapController {
 
   _clearWarningBannerIfNoErrors() {
     const banner = document.getElementById('mapFallbackBanner');
-    if (banner && !this.tileErrorDetected) {
+    if (banner && !this.tileErrorDetected && !this.googleAlertMessage) {
       banner.classList.add('hidden');
     } else if (banner && this.tomtomAlertMessage) {
       this._showBanner('warn', this.tomtomAlertMessage);
+    } else if (banner && this.googleAlertMessage) {
+      this._showBanner('warn', this.googleAlertMessage);
     }
   }
 

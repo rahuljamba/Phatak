@@ -34,6 +34,7 @@ CROSSINGS_PATH = DATA_DIR / "PunjabRailwayCrossings.json"
 
 # Environment-driven configuration (NEVER hardcode secrets in frontend code)
 TOMTOM_API_KEY = os.environ.get("TOMTOM_API_KEY", "").strip()
+GOOGLE_MAPS_API_KEY = os.environ.get("GOOGLE_MAPS_API_KEY", "").strip()
 TRAIN_POLL_INTERVAL_SECONDS = max(2, int(os.environ.get("TRAIN_POLL_INTERVAL_SECONDS", "2")))
 CROWD_API_URL = os.environ.get("CROWD_API_URL", "").strip()
 LIVE_TRAIN_API_URL = os.environ.get("LIVE_TRAIN_API_URL", "").strip()
@@ -762,15 +763,18 @@ async def fetch_city_live_trains(
 # REST Endpoints
 # ============================================================================
 
-@router.get("/config", summary="Get TomTom Map Configuration & Kalman Parameters")
+@router.get("/config", summary="Get TomTom & Google Maps Configuration + Kalman Parameters")
 async def get_map_config(authorization: Optional[str] = Header(None)):
     verify_admin_token(authorization)
+    gmaps_key = os.environ.get("GOOGLE_MAPS_API_KEY", GOOGLE_MAPS_API_KEY).strip()
     return {
         "status": "ok",
         "tomtom_configured": bool(TOMTOM_API_KEY),
         "tomtom_status": _tomtom_runtime_status["status"],
         "tomtom_message": _tomtom_runtime_status["message"],
-        "default_style": "voyager",
+        "google_maps_configured": bool(gmaps_key),
+        "google_maps_api_key": gmaps_key if gmaps_key else None,
+        "default_style": "google" if gmaps_key else "voyager",
         "tile_url_template": "/apis/admin/map/tiles/{style}/{z}/{x}/{y}.png",
         "traffic_tile_url_template": "/apis/admin/map/traffic-tiles/{z}/{x}/{y}.png",
         "available_cities": topology_store.available_cities,
@@ -834,6 +838,44 @@ async def check_tomtom_health(authorization: Optional[str] = Header(None)):
             "last_checked": datetime.now(timezone.utc).isoformat(),
         })
     return _tomtom_runtime_status
+
+
+@router.get("/google-health", summary="Verify Server-Side Google Maps API Key")
+async def check_google_maps_health(authorization: Optional[str] = Header(None)):
+    verify_admin_token(authorization)
+    gmaps_key = os.environ.get("GOOGLE_MAPS_API_KEY", GOOGLE_MAPS_API_KEY).strip()
+    if not gmaps_key:
+        return {
+            "status": "missing_key",
+            "message": "GOOGLE_MAPS_API_KEY environment variable is not configured in Phatak Env.",
+            "last_checked": datetime.now(timezone.utc).isoformat(),
+        }
+
+    test_url = "https://maps.googleapis.com/maps/api/staticmap"
+    try:
+        async with httpx.AsyncClient(timeout=6.0) as client:
+            resp = await client.get(
+                test_url,
+                params={"center": "30.91225,75.84938", "zoom": 12, "size": "120x120", "key": gmaps_key},
+            )
+            if resp.status_code == 200:
+                return {
+                    "status": "ok",
+                    "message": "Google Maps Platform API connected and active.",
+                    "last_checked": datetime.now(timezone.utc).isoformat(),
+                }
+            return {
+                "status": "not_activated",
+                "http_status": resp.status_code,
+                "message": f"Google Maps rejected key (HTTP {resp.status_code}). Enable Maps JavaScript API & billing in Google Cloud Console.",
+                "last_checked": datetime.now(timezone.utc).isoformat(),
+            }
+    except Exception as e:
+        return {
+            "status": "error",
+            "message": f"Google Maps check failed: {e}",
+            "last_checked": datetime.now(timezone.utc).isoformat(),
+        }
 
 
 @router.get("/tiles/{style}/{z}/{x}/{y}.png", summary="Authenticated TomTom Raster Tile Proxy")

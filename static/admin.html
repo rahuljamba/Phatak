@@ -513,9 +513,10 @@
           </select>
         </div>
 
-        <div class="w-40">
+        <div class="w-44">
           <label class="block text-[10px] font-bold text-slate-400 uppercase mb-1">Map Style</label>
           <select id="mapStyleSelect" class="w-full px-2 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white focus:outline-none focus:border-blue-500">
+            <option value="google">Google Maps + TomTom</option>
             <option value="voyager" selected>Google-Style Street</option>
             <option value="main">TomTom Light</option>
             <option value="night">TomTom Dark</option>
@@ -566,8 +567,8 @@
 
         <!-- Floating Overhead Zoom & Center Controls -->
         <div class="absolute top-3 right-3 z-10 flex flex-col space-y-1.5">
-          <button onclick="window.adminMapCtrl?.map?.zoomIn()" class="w-9 h-9 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-slate-700 text-white font-bold shadow-lg">+</button>
-          <button onclick="window.adminMapCtrl?.map?.zoomOut()" class="w-9 h-9 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-slate-700 text-white font-bold shadow-lg">−</button>
+          <button onclick="window.adminMapCtrl?.zoomIn()" class="w-9 h-9 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-slate-700 text-white font-bold shadow-lg">+</button>
+          <button onclick="window.adminMapCtrl?.zoomOut()" class="w-9 h-9 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-slate-700 text-white font-bold shadow-lg">−</button>
           <button onclick="window.adminMapCtrl?.centerOnCity()" class="w-9 h-9 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-slate-700 text-cyan-300 font-bold shadow-lg" title="Center City">⌖</button>
           <button onclick="window.adminMapCtrl?.zoomFullPunjab()" class="w-9 h-9 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-slate-700 text-amber-300 text-xs font-bold shadow-lg" title="All Punjab">PB</button>
         </div>
@@ -654,8 +655,8 @@
         sidebar.classList.remove('md:hidden');
         if (btnText) btnText.textContent = 'Hide Menu';
       }
-      if (window.adminMapCtrl?.map) {
-        setTimeout(() => window.adminMapCtrl.map.resize(), 80);
+      if (window.adminMapCtrl) {
+        window.adminMapCtrl.resize();
       }
     }
 

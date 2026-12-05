@@ -47,9 +47,14 @@ def test_map_config_and_topology():
     assert cfg_res.status_code == 200, cfg_res.text
     cfg = cfg_res.json()
     assert cfg["status"] == "ok"
+    assert "google_maps_configured" in cfg
     assert "Ludhiana" in cfg["available_cities"]
     assert cfg["dataset_summary"]["tracks"] >= 1000
     assert cfg["dataset_summary"]["stations"] >= 300
+
+    g_health_res = client.get("/apis/admin/map/google-health", headers=headers)
+    assert g_health_res.status_code == 200, g_health_res.text
+    assert g_health_res.json()["status"] in ("ok", "missing_key", "not_activated", "error")
 
     topo_res = client.get("/apis/admin/map/topology?city=Ludhiana", headers=headers)
     assert topo_res.status_code == 200, topo_res.text

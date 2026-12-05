@@ -250,7 +250,11 @@ async def get_dashboard():
 async def get_admin():
     """Serves the unified Admin Portal with Registered Users and Crossing Map sections."""
     if STATIC_ADMIN.exists():
-        return FileResponse(str(STATIC_ADMIN), media_type="text/html")
+        return FileResponse(
+            str(STATIC_ADMIN),
+            media_type="text/html",
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        )
     return JSONResponse(
         {"message": "admin.html not found.", "status": "error"},
         status_code=404,

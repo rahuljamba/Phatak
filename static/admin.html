@@ -123,13 +123,13 @@
     <div
       id="mobileSidebarBackdrop"
       onclick="toggleMobileSidebar(false)"
-      class="fixed inset-0 bg-slate-950/70 backdrop-blur-sm z-40 hidden lg:hidden"
+      class="fixed inset-0 bg-slate-950/70 backdrop-blur-sm z-40 hidden md:hidden"
     ></div>
 
     <!-- Left Navigation Sidebar -->
     <aside
       id="adminSidebar"
-      class="fixed inset-y-0 left-0 z-50 w-64 bg-slate-900/95 backdrop-blur-xl border-r border-slate-800 flex flex-col justify-between transform -translate-x-full lg:translate-x-0 lg:static lg:shrink-0 transition-transform duration-200 ease-out"
+      class="fixed inset-y-0 left-0 z-50 w-64 bg-slate-900/95 backdrop-blur-xl border-r border-slate-800 flex flex-col justify-between transform -translate-x-full md:translate-x-0 md:static md:shrink-0 transition-transform duration-200 ease-out"
     >
       <div>
         <!-- Brand Logo -->
@@ -148,7 +148,7 @@
               <p class="text-[10px] text-slate-400">Control Center</p>
             </div>
           </a>
-          <button onclick="toggleMobileSidebar(false)" class="lg:hidden text-slate-400 hover:text-white text-lg px-1">✕</button>
+          <button onclick="toggleMobileSidebar(false)" class="md:hidden text-slate-400 hover:text-white text-lg px-1">✕</button>
         </div>
 
         <!-- Sidebar Menu Items -->
@@ -216,21 +216,39 @@
 
       <!-- Slim Top Utility Header -->
       <header class="sticky top-0 z-30 border-b border-slate-800 bg-slate-900/80 backdrop-blur-md">
-        <div class="px-4 sm:px-6 lg:px-8 h-14 flex items-center justify-between">
-          <div class="flex items-center space-x-3">
+        <div class="px-4 sm:px-6 lg:px-8 h-14 flex items-center justify-between gap-2">
+          <div class="flex items-center space-x-2.5 min-w-0">
             <button
               onclick="toggleMobileSidebar(true)"
-              class="lg:hidden p-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-200 hover:text-white"
+              class="md:hidden p-2 rounded-xl bg-slate-800 border border-slate-700 text-slate-200 hover:text-white shrink-0"
               aria-label="Open menu"
             >
               <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M4 6h16M4 12h16M4 18h16"/></svg>
             </button>
-            <h1 id="activeSectionTitle" class="text-sm sm:text-base font-extrabold text-white tracking-tight">
+            <h1 id="activeSectionTitle" class="text-sm sm:text-base font-extrabold text-white tracking-tight truncate">
               Registered Users Intelligence
             </h1>
           </div>
 
-          <div class="flex items-center space-x-2.5">
+          <div class="flex items-center space-x-2 shrink-0">
+            <!-- Quick Crossing Map / Users Switcher on smaller viewports (< md) -->
+            <div class="flex md:hidden items-center bg-slate-950/90 p-0.5 rounded-xl border border-slate-800">
+              <button
+                id="mobileTabUsersBtn"
+                onclick="switchAdminSection('users')"
+                class="px-2 py-1 rounded-lg text-[11px] font-bold bg-blue-600 text-white"
+              >
+                👥 Users
+              </button>
+              <button
+                id="mobileTabMapBtn"
+                onclick="switchAdminSection('map')"
+                class="px-2 py-1 rounded-lg text-[11px] font-bold text-slate-300 hover:text-white"
+              >
+                🚧 Crossing Map
+              </button>
+            </div>
+
             <button
               onclick="refreshCurrentSection()"
               id="refreshBtn"
@@ -685,6 +703,8 @@
       const mapSec = document.getElementById('adminMapSection');
       const tabUsers = document.getElementById('tabUsersBtn');
       const tabMap = document.getElementById('tabMapBtn');
+      const mobUsers = document.getElementById('mobileTabUsersBtn');
+      const mobMap = document.getElementById('mobileTabMapBtn');
       const titleEl = document.getElementById('activeSectionTitle');
 
       toggleMobileSidebar(false);
@@ -695,6 +715,8 @@
         if (titleEl) titleEl.textContent = 'Crossing Map • Live Railway Telemetry';
         tabUsers.className = 'w-full flex items-center space-x-3 px-3.5 py-2.5 rounded-xl text-xs font-bold text-slate-300 hover:bg-slate-800/80 hover:text-white transition-all text-left';
         tabMap.className = 'w-full flex items-center space-x-3 px-3.5 py-2.5 rounded-xl text-xs font-bold bg-blue-600 text-white shadow-md shadow-blue-600/20 transition-all text-left';
+        if (mobUsers) mobUsers.className = 'px-2 py-1 rounded-lg text-[11px] font-bold text-slate-300 hover:text-white';
+        if (mobMap) mobMap.className = 'px-2 py-1 rounded-lg text-[11px] font-bold bg-blue-600 text-white';
         if (window.initAdminRailwayMap) {
           window.initAdminRailwayMap();
         }
@@ -704,6 +726,8 @@
         if (titleEl) titleEl.textContent = 'Registered Users Intelligence';
         tabUsers.className = 'w-full flex items-center space-x-3 px-3.5 py-2.5 rounded-xl text-xs font-bold bg-blue-600 text-white shadow-md shadow-blue-600/20 transition-all text-left';
         tabMap.className = 'w-full flex items-center space-x-3 px-3.5 py-2.5 rounded-xl text-xs font-bold text-slate-300 hover:bg-slate-800/80 hover:text-white transition-all text-left';
+        if (mobUsers) mobUsers.className = 'px-2 py-1 rounded-lg text-[11px] font-bold bg-blue-600 text-white';
+        if (mobMap) mobMap.className = 'px-2 py-1 rounded-lg text-[11px] font-bold text-slate-300 hover:text-white';
       }
     }
 

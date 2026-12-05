@@ -77,11 +77,14 @@ async def fetch_ntes_live_trains(station_code: str, force_refresh: bool = False)
 
     trains_raw: List[Dict[str, Any]] = []
     try:
-        raw_res = await asyncio.to_thread(ntes_client.station_live, norm_code, hours=8)
+        raw_res = await asyncio.wait_for(
+            asyncio.to_thread(ntes_client.station_live, norm_code, hours=8),
+            timeout=7.5,
+        )
         if isinstance(raw_res, dict):
             trains_raw = raw_res.get("TrainsAtStation", [])
     except Exception as e:
-        logger.warning(f"Error querying official NTES for station {norm_code}: {e}")
+        logger.warning(f"Error or timeout querying official NTES for station {norm_code}: {e}")
 
     now = datetime.now()
     parsed_trains: List[Dict[str, Any]] = []

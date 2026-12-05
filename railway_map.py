@@ -39,6 +39,7 @@ CROWD_API_URL = os.environ.get("CROWD_API_URL", "").strip()
 LIVE_TRAIN_API_URL = os.environ.get("LIVE_TRAIN_API_URL", "").strip()
 
 TOMTOM_TILE_BASE = "https://api.tomtom.com/map/1/tile/basic"
+TOMTOM_TRAFFIC_TILE_BASE = "https://api.tomtom.com/traffic/map/4/tile/flow/relative0"
 TOMTOM_NEARBY_BASE = "https://api.tomtom.com/search/2/nearbySearch/.json"
 
 router = APIRouter(prefix="/apis/admin/map", tags=["Admin Live Railway Map"])
@@ -752,7 +753,9 @@ async def get_map_config(authorization: Optional[str] = Header(None)):
         "tomtom_configured": bool(TOMTOM_API_KEY),
         "tomtom_status": _tomtom_runtime_status["status"],
         "tomtom_message": _tomtom_runtime_status["message"],
+        "default_style": "main",
         "tile_url_template": "/apis/admin/map/tiles/{style}/{z}/{x}/{y}.png",
+        "traffic_tile_url_template": "/apis/admin/map/traffic-tiles/{z}/{x}/{y}.png",
         "available_cities": topology_store.available_cities,
         "default_city": "Ludhiana",
         "poll_interval_seconds": TRAIN_POLL_INTERVAL_SECONDS,
@@ -872,6 +875,64 @@ async def proxy_tomtom_tile(
             status_code=status.HTTP_502_BAD_GATEWAY,
             content={"error_code": "TOMTOM_UNREACHABLE", "message": f"TomTom map load failure: {e}"},
         )
+
+
+@router.get("/traffic-tiles/{z}/{x}/{y}.png", summary="Authenticated TomTom Live Traffic Flow Tile Proxy")
+async def proxy_tomtom_traffic_tile(
+    z: int,
+    x: int,
+    y: int,
+    authorization: Optional[str] = Header(None),
+    token: Optional[str] = Query(None),
+):
+    verify_admin_token(authorization, token_query=token)
+
+    if not TOMTOM_API_KEY:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"error_code": "TOMTOM_KEY_MISSING", "message": "TOMTOM_API_KEY not configured."},
+        )
+
+    cache_key = f"traffic/{z}/{x}/{y}"
+    now = time.time()
+    if cache_key in _tile_cache:
+        ts, img_bytes = _tile_cache[cache_key]
+        if now - ts < 90:  # 90s cache for live road traffic tiles
+            _tile_cache.move_to_end(cache_key)
+            return Response(content=img_bytes, media_type="image/png", headers={"Cache-Control": "public, max-age=90"})
+
+    url = f"{TOMTOM_TRAFFIC_TILE_BASE}/{z}/{x}/{y}.png"
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.get(url, params={"key": TOMTOM_API_KEY, "tileSize": 256, "thickness": 6})
+            if resp.status_code == 200:
+                _tile_cache[cache_key] = (now, resp.content)
+                while len(_tile_cache) > _TILE_CACHE_MAX:
+                    _tile_cache.popitem(last=False)
+                return Response(content=resp.content, media_type="image/png", headers={"Cache-Control": "public, max-age=90"})
+            return JSONResponse(
+                status_code=resp.status_code,
+                content={"error_code": "TOMTOM_TRAFFIC_ERROR", "message": f"TomTom traffic tile returned {resp.status_code}."},
+            )
+    except Exception as e:
+        return JSONResponse(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            content={"error_code": "TOMTOM_TRAFFIC_UNREACHABLE", "message": f"TomTom traffic load failure: {e}"},
+        )
+
+
+@router.get("/punjab-network", summary="Full Punjab Unbroken Railway Tracks, Stations & Crossings")
+async def get_full_punjab_network(authorization: Optional[str] = Header(None)):
+    verify_admin_token(authorization)
+    return {
+        "status": "ok",
+        "tracks": [
+            {"id": t["id"], "name": t["name"], "coords": t["coords"]}
+            for t in topology_store.tracks
+        ],
+        "stations": topology_store.stations,
+        "crossings": topology_store.crossings,
+    }
 
 
 @router.get("/topology", summary="Get City Railway Topology, Stations, Tracks, Crossings & Landmarks")

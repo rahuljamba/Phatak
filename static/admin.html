@@ -445,32 +445,33 @@
     </main>
 
     <!-- ===================================================================== -->
-    <!-- Crossing Map View Section (TomTom + Kalman Filter + Track Snap)       -->
+    <!-- Crossing Map View Section (Full-Width TomTom Light Overhead Map)      -->
     <!-- ===================================================================== -->
-    <main id="adminMapSection" class="hidden max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-4">
+    <main id="adminMapSection" class="hidden w-full px-3 sm:px-5 py-4 space-y-3">
 
       <!-- Top Header & Live Telemetry Status Bar -->
-      <div class="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+      <div class="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2">
         <div>
-          <h2 class="text-xl sm:text-2xl font-extrabold text-white tracking-tight flex items-center space-x-2">
+          <h2 class="text-lg sm:text-xl font-extrabold text-white tracking-tight flex items-center space-x-2">
             <span>🚧</span>
-            <span>Crossing Map &amp; Live Railway Monitor</span>
+            <span>Punjab Crossing &amp; Live Railway Map</span>
           </h2>
-          <p class="text-xs text-slate-400 mt-0.5">
-            TomTom Maps + Railway Tracks, Stations, Crossings, Landmarks, Crowd Levels &amp; 4D Kalman Filter
+          <p class="text-[11px] text-slate-400">
+            TomTom Light Map • Live Road Traffic • Unbroken Full Punjab Tracks • 12:00 Top-Down View • Kalman Track Snapping
           </p>
         </div>
 
-        <div class="flex flex-wrap items-center gap-2">
-          <span id="tomtomKeyStatusBadge" class="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 border border-slate-700 text-[11px] font-bold">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span id="tomtomKeyStatusBadge" class="px-2 py-1 rounded-lg bg-slate-800 text-slate-300 border border-slate-700 text-[11px] font-bold">
             TomTom: Checking...
           </span>
-          <span id="mapStreamStatusPill" class="inline-flex items-center space-x-1.5 px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 border border-slate-700 text-[11px] font-bold">
+          <span id="mapStreamStatusPill" class="inline-flex items-center space-x-1.5 px-2 py-1 rounded-lg bg-slate-800 text-slate-300 border border-slate-700 text-[11px] font-bold">
             <span>Connecting...</span>
           </span>
-          <span id="mapStationCount" class="px-2.5 py-1 rounded-lg bg-slate-900 text-cyan-300 border border-slate-800 text-[11px] font-mono">0 Stations</span>
-          <span id="mapTrackCount" class="px-2.5 py-1 rounded-lg bg-slate-900 text-blue-300 border border-slate-800 text-[11px] font-mono">0 Tracks</span>
-          <span class="px-2.5 py-1 rounded-lg bg-slate-900 text-slate-400 border border-slate-800 text-[11px] font-mono">
+          <span id="mapTrackCount" class="px-2 py-1 rounded-lg bg-slate-900 text-blue-300 border border-slate-800 text-[11px] font-mono">1005 Tracks</span>
+          <span id="mapStationCount" class="px-2 py-1 rounded-lg bg-slate-900 text-cyan-300 border border-slate-800 text-[11px] font-mono">339 Stations</span>
+          <span id="mapCrossingCount" class="px-2 py-1 rounded-lg bg-slate-900 text-amber-300 border border-slate-800 text-[11px] font-mono">1851 Phataks</span>
+          <span class="px-2 py-1 rounded-lg bg-slate-900 text-slate-400 border border-slate-800 text-[11px] font-mono">
             Sync: <strong id="mapLastUpdate" class="text-slate-200">--</strong>
           </span>
         </div>
@@ -479,133 +480,97 @@
       <!-- Fallback & Error Status Banner -->
       <div id="mapFallbackBanner" class="hidden"></div>
 
-      <!-- Interactive Map Controls Toolbar -->
-      <div class="glass-card rounded-2xl p-3.5 border border-slate-800 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5 items-center">
-        <div>
-          <label class="block text-[10px] font-bold text-slate-400 uppercase mb-1">Selected City</label>
+      <!-- Compact Single-Row Map Controls Toolbar -->
+      <div class="glass-card rounded-2xl p-3 border border-slate-800 flex flex-wrap items-end gap-2.5">
+        <div class="min-w-[130px] flex-1 sm:flex-none">
+          <label class="block text-[10px] font-bold text-slate-400 uppercase mb-1">City</label>
           <select id="mapCitySelect" class="w-full px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white font-semibold focus:outline-none focus:border-blue-500">
             <option value="Ludhiana">Ludhiana</option>
           </select>
         </div>
 
-        <div>
-          <label class="block text-[10px] font-bold text-slate-400 uppercase mb-1">Station Search</label>
-          <input id="mapStationSearchInput" type="text" placeholder="Station name / code..." class="w-full px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-blue-500" />
+        <div class="min-w-[160px] flex-1 sm:flex-none">
+          <label class="block text-[10px] font-bold text-slate-400 uppercase mb-1">Jump to Station</label>
+          <select id="mapStationJumpSelect" class="w-full px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white focus:outline-none focus:border-blue-500">
+            <option value="">Jump to Station...</option>
+          </select>
         </div>
 
-        <div>
-          <label class="block text-[10px] font-bold text-slate-400 uppercase mb-1">Train Search</label>
-          <input id="mapTrainSearchInput" type="text" placeholder="Train no / name..." class="w-full px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-blue-500" />
+        <div class="min-w-[170px] flex-1 sm:flex-none">
+          <label class="block text-[10px] font-bold text-slate-400 uppercase mb-1">Focus Train</label>
+          <select id="mapTrainJumpSelect" class="w-full px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white focus:outline-none focus:border-blue-500">
+            <option value="">Focus Train...</option>
+          </select>
         </div>
 
-        <div class="grid grid-cols-2 gap-2">
-          <div>
-            <label class="block text-[10px] font-bold text-slate-400 uppercase mb-1">Map Theme</label>
-            <select id="mapStyleSelect" class="w-full px-2 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white focus:outline-none focus:border-blue-500">
-              <option value="night">TomTom Night</option>
-              <option value="main">TomTom Day</option>
-            </select>
-          </div>
-          <div>
-            <label class="block text-[10px] font-bold text-slate-400 uppercase mb-1">Interval</label>
-            <select id="mapIntervalSelect" class="w-full px-2 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white font-mono focus:outline-none focus:border-blue-500">
-              <option value="2">2s</option>
-              <option value="5" selected>5s</option>
-              <option value="10">10s</option>
-              <option value="15">15s</option>
-            </select>
-          </div>
+        <div class="w-32">
+          <label class="block text-[10px] font-bold text-slate-400 uppercase mb-1">TomTom Style</label>
+          <select id="mapStyleSelect" class="w-full px-2 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white focus:outline-none focus:border-blue-500">
+            <option value="main" selected>TomTom Light</option>
+            <option value="night">TomTom Dark</option>
+          </select>
         </div>
 
-        <div class="flex flex-wrap gap-1.5 pt-3 sm:pt-4">
-          <button id="mapPauseBtn" onclick="window.adminMapCtrl?.togglePause()" class="px-3 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 text-xs font-bold flex items-center space-x-1.5">
+        <div class="w-20">
+          <label class="block text-[10px] font-bold text-slate-400 uppercase mb-1">Refresh</label>
+          <select id="mapIntervalSelect" class="w-full px-2 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white font-mono focus:outline-none focus:border-blue-500">
+            <option value="2">2s</option>
+            <option value="5" selected>5s</option>
+            <option value="10">10s</option>
+            <option value="15">15s</option>
+          </select>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-1.5">
+          <button id="mapPauseBtn" onclick="window.adminMapCtrl?.togglePause()" class="px-3 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 text-xs font-bold flex items-center space-x-1">
             <span>⏸</span><span>Pause</span>
           </button>
-          <button onclick="window.adminMapCtrl?.centerOnSelectedTrain()" class="px-2.5 py-1.5 rounded-xl bg-blue-600/20 hover:bg-blue-600/30 text-blue-300 border border-blue-500/30 text-xs font-bold" title="Center on Selected Train">
-            🎯 Train
+          <button onclick="window.adminMapCtrl?.zoomFullPunjab()" class="px-2.5 py-1.5 rounded-xl bg-indigo-600/25 hover:bg-indigo-600/35 text-indigo-200 border border-indigo-500/40 text-xs font-bold" title="View All Punjab Tracks">
+            🗺️ Full Punjab
           </button>
-          <button onclick="window.adminMapCtrl?.centerOnBrowserLocation()" class="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-bold" title="Center on Current Location">
-            📍 Me
+          <button onclick="window.adminMapCtrl?.centerOnSelectedTrain()" class="px-2.5 py-1.5 rounded-xl bg-blue-600/20 hover:bg-blue-600/30 text-blue-300 border border-blue-500/30 text-xs font-bold" title="Center on Train">
+            🚆 Train
           </button>
         </div>
 
-        <div class="flex flex-col space-y-1 text-[11px] text-slate-300 pt-1">
+        <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-300 ml-auto">
           <label class="inline-flex items-center space-x-1.5 cursor-pointer">
-            <input id="mapToggleRawGps" type="checkbox" checked class="rounded bg-slate-900 border-slate-700 text-blue-500" />
-            <span>Show Raw Noisy GPS</span>
+            <input id="mapToggleTraffic" type="checkbox" checked class="rounded bg-slate-900 border-slate-700 text-emerald-500" />
+            <span>Live Traffic</span>
+          </label>
+          <label class="inline-flex items-center space-x-1.5 cursor-pointer">
+            <input id="mapToggleCrossings" type="checkbox" checked class="rounded bg-slate-900 border-slate-700 text-amber-500" />
+            <span>Phataks</span>
           </label>
           <label class="inline-flex items-center space-x-1.5 cursor-pointer">
             <input id="mapToggleLandmarks" type="checkbox" checked class="rounded bg-slate-900 border-slate-700 text-blue-500" />
-            <span>Show City Landmarks</span>
+            <span>Landmarks</span>
           </label>
-          <div class="flex items-center space-x-3 text-[10px] text-slate-400">
-            <label class="inline-flex items-center space-x-1 cursor-pointer">
-              <input id="simGpsDelayToggle" type="checkbox" class="rounded bg-slate-900 border-slate-700" />
-              <span>Test GPS Delay</span>
-            </label>
-            <label class="inline-flex items-center space-x-1 cursor-pointer">
-              <input id="simCrowdOfflineToggle" type="checkbox" class="rounded bg-slate-900 border-slate-700" />
-              <span>Test Crowd N/A</span>
-            </label>
-          </div>
         </div>
       </div>
 
-      <!-- Responsive Map + Details Grid -->
-      <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
+      <!-- FULL-WIDTH & FULL-HEIGHT Interactive Map Viewport (No Side Detail Cards) -->
+      <div class="glass-card rounded-2xl border border-slate-800 overflow-hidden relative w-full h-[72vh] sm:h-[76vh] min-h-[520px]">
+        <div id="tomtomRailwayMap" class="w-full h-full"></div>
 
-        <!-- Map Viewport (Left 8 cols on desktop, full width on mobile) -->
-        <div class="lg:col-span-8 glass-card rounded-3xl border border-slate-800 overflow-hidden relative min-h-[440px] sm:min-h-[560px] lg:min-h-[640px]">
-          <div id="tomtomRailwayMap" class="w-full h-full min-h-[440px] sm:min-h-[560px] lg:min-h-[640px]"></div>
-
-          <!-- Floating Zoom & Recenter Controls -->
-          <div class="absolute top-3 right-3 z-10 flex flex-col space-y-1.5">
-            <button onclick="window.adminMapCtrl?.map?.zoomIn()" class="w-8 h-8 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-slate-700 text-white font-bold shadow">+</button>
-            <button onclick="window.adminMapCtrl?.map?.zoomOut()" class="w-8 h-8 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-slate-700 text-white font-bold shadow">−</button>
-            <button onclick="window.adminMapCtrl?.centerOnCity()" class="w-8 h-8 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-slate-700 text-cyan-300 font-bold shadow" title="Center City">⌖</button>
-          </div>
-
-          <!-- Compact Legend -->
-          <div class="absolute bottom-3 left-3 z-10 bg-slate-950/90 backdrop-blur-md border border-slate-800 rounded-xl px-3 py-2 text-[10px] text-slate-300 flex flex-wrap items-center gap-x-3 gap-y-1 shadow-lg max-w-[92%]">
-            <span class="inline-flex items-center space-x-1"><span class="w-3 h-0.5 bg-sky-400 inline-block"></span><span>Rail Track</span></span>
-            <span class="inline-flex items-center space-x-1"><span class="w-3 h-0.5 bg-amber-400 inline-block"></span><span>Selected Route</span></span>
-            <span class="inline-flex items-center space-x-1"><span class="w-2 h-2 rounded-full bg-rose-500 inline-block"></span><span>Raw GPS</span></span>
-            <span class="inline-flex items-center space-x-1"><span class="w-2.5 h-2.5 rounded-full bg-emerald-500 inline-block"></span><span>Low Crowd</span></span>
-            <span class="inline-flex items-center space-x-1"><span class="w-2.5 h-2.5 rounded-full bg-amber-500 inline-block"></span><span>Med Crowd</span></span>
-            <span class="inline-flex items-center space-x-1"><span class="w-2.5 h-2.5 rounded-full bg-red-500 inline-block"></span><span>High Crowd</span></span>
-            <span class="inline-flex items-center space-x-1"><span class="w-2.5 h-2.5 rounded-full bg-slate-400 inline-block"></span><span>Crowd N/A</span></span>
-          </div>
+        <!-- Floating Overhead Zoom & Center Controls -->
+        <div class="absolute top-3 right-3 z-10 flex flex-col space-y-1.5">
+          <button onclick="window.adminMapCtrl?.map?.zoomIn()" class="w-9 h-9 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-slate-700 text-white font-bold shadow-lg">+</button>
+          <button onclick="window.adminMapCtrl?.map?.zoomOut()" class="w-9 h-9 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-slate-700 text-white font-bold shadow-lg">−</button>
+          <button onclick="window.adminMapCtrl?.centerOnCity()" class="w-9 h-9 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-slate-700 text-cyan-300 font-bold shadow-lg" title="Center City">⌖</button>
+          <button onclick="window.adminMapCtrl?.zoomFullPunjab()" class="w-9 h-9 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-slate-700 text-amber-300 text-xs font-bold shadow-lg" title="All Punjab">PB</button>
         </div>
 
-        <!-- Side Details Drawer (Right 4 cols on desktop) -->
-        <div class="lg:col-span-4 space-y-4">
-
-          <!-- Selected Train Panel -->
-          <div class="glass-card rounded-2xl p-4 border border-slate-800">
-            <h3 class="text-xs font-extrabold uppercase tracking-wider text-slate-400 mb-3 flex items-center justify-between">
-              <span>🚆 Selected Train Details</span>
-              <span class="text-[10px] text-indigo-300 font-mono">4D Kalman Filter</span>
-            </h3>
-            <div id="selectedTrainPanel">
-              <div class="text-xs text-slate-500 py-4 text-center">Waiting for live telemetry...</div>
-            </div>
-          </div>
-
-          <!-- Active Trains Selector -->
-          <div class="glass-card rounded-2xl p-4 border border-slate-800">
-            <div class="flex items-center justify-between mb-2.5">
-              <h3 class="text-xs font-extrabold uppercase tracking-wider text-slate-400">Active Corridor Trains</h3>
-              <span id="liveTrainsCount" class="px-2 py-0.5 rounded-md bg-blue-500/15 text-blue-300 font-mono font-bold text-[10px]">0</span>
-            </div>
-            <div id="liveTrainsList" class="space-y-2 max-h-44 overflow-y-auto pr-1"></div>
-          </div>
-
-          <!-- Station Crowd Levels -->
-          <div class="glass-card rounded-2xl p-4 border border-slate-800">
-            <h3 class="text-xs font-extrabold uppercase tracking-wider text-slate-400 mb-2.5">Station Crowd Levels</h3>
-            <div id="stationCrowdList" class="space-y-2 max-h-56 overflow-y-auto pr-1"></div>
-          </div>
-
+        <!-- Clean Visual Map Legend -->
+        <div class="absolute bottom-3 left-3 z-10 bg-white/95 text-slate-800 backdrop-blur-md border border-slate-300 rounded-xl px-3 py-2 text-[10px] font-semibold flex flex-wrap items-center gap-x-3 gap-y-1 shadow-xl max-w-[94%]">
+          <span class="inline-flex items-center space-x-1"><span class="w-3.5 h-1 bg-blue-600 inline-block rounded"></span><span>Rail Track</span></span>
+          <span class="inline-flex items-center space-x-1"><span>🚆</span><span>Live Train</span></span>
+          <span class="inline-flex items-center space-x-1"><span>🚧</span><span>Phatak Gate</span></span>
+          <span class="inline-flex items-center space-x-1"><span>🚉</span><span>Station</span></span>
+          <span class="inline-flex items-center space-x-1"><span class="w-2.5 h-2.5 rounded-full bg-emerald-500 inline-block"></span><span>Low Crowd / Free Road</span></span>
+          <span class="inline-flex items-center space-x-1"><span class="w-2.5 h-2.5 rounded-full bg-amber-500 inline-block"></span><span>Medium</span></span>
+          <span class="inline-flex items-center space-x-1"><span class="w-2.5 h-2.5 rounded-full bg-red-500 inline-block"></span><span>High / Traffic Jam</span></span>
+          <span class="inline-flex items-center space-x-1"><span class="w-2.5 h-2.5 rounded-full bg-slate-400 inline-block"></span><span>N/A</span></span>
         </div>
       </div>
 

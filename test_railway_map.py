@@ -59,6 +59,16 @@ def test_map_config_and_topology():
     assert len(topo["tracks"]) > 0
     assert len(topo["stations"]) > 0
     assert len(topo["landmarks"]) > 0
+
+    net_res = client.get("/apis/admin/map/punjab-network", headers=headers)
+    assert net_res.status_code == 200, net_res.text
+    net = net_res.json()
+    assert len(net["tracks"]) >= 1000
+    assert len(net["stations"]) >= 300
+    assert len(net["crossings"]) >= 1800
+
+    traffic_res = client.get("/apis/admin/map/traffic-tiles/12/2908/1680.png", headers=headers)
+    assert traffic_res.status_code in (200, 401, 503)
     print("✓ test_map_config_and_topology passed")
 
 

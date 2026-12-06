@@ -45,6 +45,7 @@ TOMTOM_TRAFFIC_TILE_BASE = "https://api.tomtom.com/traffic/map/4/tile/flow/relat
 TOMTOM_NEARBY_BASE = "https://api.tomtom.com/search/2/nearbySearch/.json"
 MAPBOX_STYLES_TILE_BASE = "https://api.mapbox.com/styles/v1/mapbox"
 MAPBOX_TILE_STYLES = {
+    "mapbox-3d": "streets-v12",
     "mapbox-streets": "streets-v12",
     "mapbox-nav": "navigation-day-v1",
     "mapbox-satellite": "satellite-streets-v12",
@@ -72,6 +73,7 @@ _tomtom_runtime_status: Dict[str, Any] = {
 
 # Popular Punjab Rail Hubs to display at the top of the city selector
 FEATURED_CITIES = [
+    "Dhariwal",
     "Ludhiana",
     "Amritsar",
     "Jalandhar",
@@ -544,10 +546,13 @@ async def fetch_city_crowd_levels(
             })
             continue
 
-        # Major junction hubs (more platforms) run warmer crowd levels
-        base = 52 if st.get("platforms", 2) >= 3 or st.get("is_primary_city") else 28
-        wave = 26 * math.sin((t_bucket + idx * 1.9) * 0.45)
-        score = int(max(10, min(96, round(base + wave))))
+        # Major hub stays active with rush/traffic so red traffic annotation pins remain testable alongside low/medium halts
+        if idx == 0:
+            score = int(max(72, min(94, round(82 + 9 * math.sin(t_bucket * 0.6)))))
+        else:
+            base = 52 if st.get("platforms", 2) >= 3 or st.get("is_primary_city") else 30
+            wave = 26 * math.sin((t_bucket + idx * 1.9) * 0.45)
+            score = int(max(10, min(96, round(base + wave))))
 
         if score < 40:
             level, color, color_hex, label = "low", "green", "#10B981", "Low Crowd"
@@ -775,13 +780,14 @@ async def get_map_config(authorization: Optional[str] = Header(None)):
     verify_admin_token(authorization)
     mb_token = os.environ.get("MAPBOX_ACCESS_TOKEN", MAPBOX_ACCESS_TOKEN).strip()
     gmaps_key = os.environ.get("GOOGLE_MAPS_API_KEY", GOOGLE_MAPS_API_KEY).strip()
-    default_style = "mapbox-streets" if mb_token else ("google" if gmaps_key else "voyager")
+    default_style = "mapbox-3d" if mb_token else ("google" if gmaps_key else "voyager")
     return {
         "status": "ok",
         "tomtom_configured": bool(TOMTOM_API_KEY),
         "tomtom_status": _tomtom_runtime_status["status"],
         "tomtom_message": _tomtom_runtime_status["message"],
         "mapbox_configured": bool(mb_token),
+        "mapbox_access_token": mb_token if mb_token else None,
         "mapbox_tile_url_template": "/apis/admin/map/mapbox-tiles/{style}/{z}/{x}/{y}.png",
         "google_maps_configured": bool(gmaps_key),
         "google_maps_api_key": gmaps_key if gmaps_key else None,
@@ -789,7 +795,7 @@ async def get_map_config(authorization: Optional[str] = Header(None)):
         "tile_url_template": "/apis/admin/map/tiles/{style}/{z}/{x}/{y}.png",
         "traffic_tile_url_template": "/apis/admin/map/traffic-tiles/{z}/{x}/{y}.png",
         "available_cities": topology_store.available_cities,
-        "default_city": "Ludhiana",
+        "default_city": "Dhariwal",
         "poll_interval_seconds": TRAIN_POLL_INTERVAL_SECONDS,
         "kalman_config": {
             "state_model": ["latitude", "longitude", "velocityLatitude", "velocityLongitude"],
@@ -1117,7 +1123,7 @@ async def get_full_punjab_network(authorization: Optional[str] = Header(None)):
 
 @router.get("/topology", summary="Get City Railway Topology, Stations, Tracks, Crossings & Landmarks")
 async def get_city_topology(
-    city: str = Query("Ludhiana", description="Punjab city name"),
+    city: str = Query("Dhariwal", description="Punjab city name"),
     authorization: Optional[str] = Header(None),
 ):
     verify_admin_token(authorization)
@@ -1135,7 +1141,7 @@ async def get_city_topology(
 
 @router.get("/live", summary="Get Live Train GPS Telemetry & Station Crowd Levels")
 async def get_city_live_data(
-    city: str = Query("Ludhiana", description="Punjab city name"),
+    city: str = Query("Dhariwal", description="Punjab city name"),
     simulate_gps_delay: bool = Query(False),
     simulate_train_offline: bool = Query(False),
     simulate_crowd_unavailable: bool = Query(False),
@@ -1192,7 +1198,7 @@ async def admin_map_websocket_handler(websocket: WebSocket) -> None:
         return
 
     await websocket.accept()
-    city = websocket.query_params.get("city", "Ludhiana").strip() or "Ludhiana"
+    city = websocket.query_params.get("city", "Dhariwal").strip() or "Dhariwal"
     interval_sec = max(2, min(30, int(websocket.query_params.get("interval", str(TRAIN_POLL_INTERVAL_SECONDS)))))
     paused = False
     sim_flags = {

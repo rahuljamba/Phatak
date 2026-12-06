@@ -47,8 +47,10 @@ def test_map_config_and_topology():
     assert cfg_res.status_code == 200, cfg_res.text
     cfg = cfg_res.json()
     assert cfg["status"] == "ok"
+    assert cfg["default_city"] == "Dhariwal"
     assert "mapbox_configured" in cfg
     assert "google_maps_configured" in cfg
+    assert "Dhariwal" in cfg["available_cities"]
     assert "Ludhiana" in cfg["available_cities"]
     assert cfg["dataset_summary"]["tracks"] >= 1000
     assert cfg["dataset_summary"]["stations"] >= 300
@@ -96,11 +98,13 @@ def test_live_trains_crowd_and_fallbacks():
     token = _get_admin_token()
     headers = {"Authorization": f"Bearer {token}"}
 
-    live_res = client.get("/apis/admin/map/live?city=Ludhiana", headers=headers)
+    live_res = client.get("/apis/admin/map/live?city=Dhariwal", headers=headers)
     assert live_res.status_code == 200, live_res.text
     data = live_res.json()
+    assert data["city"] == "Dhariwal"
     assert len(data["trains"]) >= 1
     assert len(data["crowd"]) >= 1
+    assert any(c["color"] == "red" for c in data["crowd"])
     sample_train = data["trains"][0]
     assert "raw_latitude" in sample_train
     assert "raw_longitude" in sample_train

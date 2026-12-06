@@ -34,6 +34,7 @@ CROSSINGS_PATH = DATA_DIR / "PunjabRailwayCrossings.json"
 
 # Environment-driven configuration (NEVER hardcode secrets in frontend code)
 TOMTOM_API_KEY = os.environ.get("TOMTOM_API_KEY", "").strip()
+MAPBOX_ACCESS_TOKEN = os.environ.get("MAPBOX_ACCESS_TOKEN", "").strip()
 GOOGLE_MAPS_API_KEY = os.environ.get("GOOGLE_MAPS_API_KEY", "").strip()
 TRAIN_POLL_INTERVAL_SECONDS = max(2, int(os.environ.get("TRAIN_POLL_INTERVAL_SECONDS", "2")))
 CROWD_API_URL = os.environ.get("CROWD_API_URL", "").strip()
@@ -42,6 +43,12 @@ LIVE_TRAIN_API_URL = os.environ.get("LIVE_TRAIN_API_URL", "").strip()
 TOMTOM_TILE_BASE = "https://api.tomtom.com/map/1/tile/basic"
 TOMTOM_TRAFFIC_TILE_BASE = "https://api.tomtom.com/traffic/map/4/tile/flow/relative0"
 TOMTOM_NEARBY_BASE = "https://api.tomtom.com/search/2/nearbySearch/.json"
+MAPBOX_STYLES_TILE_BASE = "https://api.mapbox.com/styles/v1/mapbox"
+MAPBOX_TILE_STYLES = {
+    "mapbox-streets": "streets-v12",
+    "mapbox-nav": "navigation-day-v1",
+    "mapbox-satellite": "satellite-streets-v12",
+}
 
 router = APIRouter(prefix="/apis/admin/map", tags=["Admin Live Railway Map"])
 
@@ -763,18 +770,22 @@ async def fetch_city_live_trains(
 # REST Endpoints
 # ============================================================================
 
-@router.get("/config", summary="Get TomTom & Google Maps Configuration + Kalman Parameters")
+@router.get("/config", summary="Get TomTom, Mapbox & Google Maps Configuration + Kalman Parameters")
 async def get_map_config(authorization: Optional[str] = Header(None)):
     verify_admin_token(authorization)
+    mb_token = os.environ.get("MAPBOX_ACCESS_TOKEN", MAPBOX_ACCESS_TOKEN).strip()
     gmaps_key = os.environ.get("GOOGLE_MAPS_API_KEY", GOOGLE_MAPS_API_KEY).strip()
+    default_style = "mapbox-streets" if mb_token else ("google" if gmaps_key else "voyager")
     return {
         "status": "ok",
         "tomtom_configured": bool(TOMTOM_API_KEY),
         "tomtom_status": _tomtom_runtime_status["status"],
         "tomtom_message": _tomtom_runtime_status["message"],
+        "mapbox_configured": bool(mb_token),
+        "mapbox_tile_url_template": "/apis/admin/map/mapbox-tiles/{style}/{z}/{x}/{y}.png",
         "google_maps_configured": bool(gmaps_key),
         "google_maps_api_key": gmaps_key if gmaps_key else None,
-        "default_style": "google" if gmaps_key else "voyager",
+        "default_style": default_style,
         "tile_url_template": "/apis/admin/map/tiles/{style}/{z}/{x}/{y}.png",
         "traffic_tile_url_template": "/apis/admin/map/traffic-tiles/{z}/{x}/{y}.png",
         "available_cities": topology_store.available_cities,
@@ -876,6 +887,116 @@ async def check_google_maps_health(authorization: Optional[str] = Header(None)):
             "message": f"Google Maps check failed: {e}",
             "last_checked": datetime.now(timezone.utc).isoformat(),
         }
+
+
+def _cache_get_tile(cache_key: str, ttl_sec: int) -> Optional[bytes]:
+    """Return cached raster tile bytes when fresh, promoting LRU entry."""
+    if cache_key not in _tile_cache:
+        return None
+    ts, img_bytes = _tile_cache[cache_key]
+    if time.time() - ts >= ttl_sec:
+        return None
+    _tile_cache.move_to_end(cache_key)
+    return img_bytes
+
+
+def _cache_put_tile(cache_key: str, img_bytes: bytes) -> None:
+    """Store raster tile bytes in bounded LRU cache."""
+    _tile_cache[cache_key] = (time.time(), img_bytes)
+    while len(_tile_cache) > _TILE_CACHE_MAX:
+        _tile_cache.popitem(last=False)
+
+
+@router.get("/mapbox-health", summary="Verify Server-Side Mapbox Access Token")
+async def check_mapbox_health(authorization: Optional[str] = Header(None)):
+    verify_admin_token(authorization)
+    mb_token = os.environ.get("MAPBOX_ACCESS_TOKEN", MAPBOX_ACCESS_TOKEN).strip()
+    if not mb_token:
+        return {
+            "status": "missing_key",
+            "message": "MAPBOX_ACCESS_TOKEN environment variable is not configured in Phatak Env.",
+            "last_checked": datetime.now(timezone.utc).isoformat(),
+        }
+
+    test_url = f"{MAPBOX_STYLES_TILE_BASE}/streets-v12/tiles/256/10/728/420"
+    try:
+        async with httpx.AsyncClient(timeout=6.0) as client:
+            resp = await client.get(test_url, params={"access_token": mb_token})
+            if resp.status_code == 200:
+                return {
+                    "status": "ok",
+                    "message": "Mapbox Styles API connected and serving tiles.",
+                    "last_checked": datetime.now(timezone.utc).isoformat(),
+                }
+            if resp.status_code in (401, 403):
+                return {
+                    "status": "invalid_key",
+                    "http_status": resp.status_code,
+                    "message": f"Invalid or restricted Mapbox access token (HTTP {resp.status_code}).",
+                    "last_checked": datetime.now(timezone.utc).isoformat(),
+                }
+            return {
+                "status": "error",
+                "http_status": resp.status_code,
+                "message": f"Mapbox tile server returned HTTP {resp.status_code}.",
+                "last_checked": datetime.now(timezone.utc).isoformat(),
+            }
+    except Exception as e:
+        return {
+            "status": "error",
+            "message": f"Mapbox service unreachable: {e}",
+            "last_checked": datetime.now(timezone.utc).isoformat(),
+        }
+
+
+@router.get("/mapbox-tiles/{style}/{z}/{x}/{y}.png", summary="Authenticated Mapbox Raster Tile Proxy")
+async def proxy_mapbox_tile(
+    style: str,
+    z: int,
+    x: int,
+    y: int,
+    authorization: Optional[str] = Header(None),
+    token: Optional[str] = Query(None),
+):
+    verify_admin_token(authorization, token_query=token)
+
+    mb_token = os.environ.get("MAPBOX_ACCESS_TOKEN", MAPBOX_ACCESS_TOKEN).strip()
+    if not mb_token:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={
+                "error_code": "MAPBOX_KEY_MISSING",
+                "message": "MAPBOX_ACCESS_TOKEN environment variable is not configured in Phatak Env.",
+            },
+        )
+
+    mapbox_style_id = MAPBOX_TILE_STYLES.get(style, "streets-v12")
+    cache_key = f"mapbox/{mapbox_style_id}/{z}/{x}/{y}"
+    cached = _cache_get_tile(cache_key, _TILE_CACHE_TTL_SEC)
+    if cached is not None:
+        return Response(content=cached, media_type="image/png", headers={"Cache-Control": "public, max-age=1800"})
+
+    url = f"{MAPBOX_STYLES_TILE_BASE}/{mapbox_style_id}/tiles/256/{z}/{x}/{y}@2x"
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.get(url, params={"access_token": mb_token})
+            if resp.status_code == 200:
+                _cache_put_tile(cache_key, resp.content)
+                return Response(content=resp.content, media_type="image/png", headers={"Cache-Control": "public, max-age=1800"})
+            if resp.status_code in (401, 403):
+                return JSONResponse(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    content={"error_code": "MAPBOX_KEY_INVALID", "message": "Invalid or restricted Mapbox access token."},
+                )
+            return JSONResponse(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                content={"error_code": "MAPBOX_TILE_ERROR", "message": f"Mapbox tile server returned {resp.status_code}."},
+            )
+    except Exception as e:
+        return JSONResponse(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            content={"error_code": "MAPBOX_UNREACHABLE", "message": f"Mapbox tile load failure: {e}"},
+        )
 
 
 @router.get("/tiles/{style}/{z}/{x}/{y}.png", summary="Authenticated TomTom Raster Tile Proxy")

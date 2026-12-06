@@ -88,8 +88,10 @@ export class AdminRailwayMapController {
     this.googleMapsApiKey = '';
     this.googleMapsConfigured = false;
     this.googleAlertMessage = null;
+    this.mapboxConfigured = false;
+    this.mapboxAlertMessage = null;
 
-    this.mapStyle = 'voyager'; // 'google' | 'voyager' | 'main' | 'night'
+    this.mapStyle = 'voyager'; // 'mapbox-streets' | 'mapbox-nav' | 'mapbox-satellite' | 'voyager' | 'main' | 'night' | 'google'
     this.selectedCity = 'Ludhiana';
     this.pollIntervalSec = 2;
     this.isPaused = false;
@@ -206,9 +208,12 @@ export class AdminRailwayMapController {
       const cfg = await this._fetchJson('/apis/admin/map/config');
       this.selectedCity = cfg.default_city || 'Ludhiana';
       this.pollIntervalSec = cfg.poll_interval_seconds || 2;
+      this.mapboxConfigured = Boolean(cfg.mapbox_configured);
       this.googleMapsApiKey = (cfg.google_maps_api_key || '').trim();
       this.googleMapsConfigured = Boolean(cfg.google_maps_configured && this.googleMapsApiKey);
-      this.mapStyle = cfg.default_style || (this.googleMapsConfigured ? 'google' : 'voyager');
+      this.mapStyle =
+        cfg.default_style ||
+        (this.mapboxConfigured ? 'mapbox-streets' : this.googleMapsConfigured ? 'google' : 'voyager');
 
       const citySelect = document.getElementById('mapCitySelect');
       if (citySelect && Array.isArray(cfg.available_cities)) {
@@ -231,7 +236,12 @@ export class AdminRailwayMapController {
   }
 
   async _initActiveEngine() {
-    if (this.mapStyle === 'google') {
+    if (this.mapStyle.startsWith('mapbox-') && !this.mapboxConfigured) {
+      this._fallbackFromMapboxFailure(
+        'MAPBOX_ACCESS_TOKEN not configured on server. Showing Crisp Street + TomTom Traffic.',
+        false
+      );
+    } else if (this.mapStyle === 'google') {
       if (!this.googleMapsConfigured) {
         this._fallbackFromGoogleFailure(
           'GOOGLE_MAPS_API_KEY not configured on server (or Maps JavaScript API not enabled). Showing Crisp Street + TomTom Traffic.',
@@ -320,6 +330,17 @@ export class AdminRailwayMapController {
     this._showBanner('warn', message);
     if (initMapLibreNow) {
       this._initMapLibre();
+    }
+  }
+
+  _fallbackFromMapboxFailure(message, reloadStyleNow = true) {
+    this.mapboxAlertMessage = message;
+    this.mapStyle = 'voyager';
+    const styleSelect = document.getElementById('mapStyleSelect');
+    if (styleSelect) styleSelect.value = 'voyager';
+    this._showBanner('warn', message);
+    if (reloadStyleNow && this.map) {
+      this.setMapStyle('voyager');
     }
   }
 
@@ -420,6 +441,14 @@ export class AdminRailwayMapController {
 
     this.map.on('error', (e) => {
       const msg = e?.error?.message || '';
+      if (e?.sourceId === 'base-map-tiles' && this.mapStyle.startsWith('mapbox-')) {
+        if (msg.includes('401') || msg.includes('503') || msg) {
+          this._fallbackFromMapboxFailure(
+            'Mapbox tiles unavailable (check MAPBOX_ACCESS_TOKEN in Phatak Env). Switched to Crisp Street + TomTom Traffic.'
+          );
+        }
+        return;
+      }
       if (msg.includes('401')) {
         this._renderTomTomHealthBanner('invalid_key', 'Invalid or expired TomTom API key. Railway corridor overlay remains active.');
       } else if (msg.includes('503')) {
@@ -439,15 +468,25 @@ export class AdminRailwayMapController {
   }
 
   _buildMapStyle(styleName = 'voyager') {
-    const isDark = styleName === 'night';
-    const baseTiles =
-      styleName === 'voyager'
-        ? [
-            'https://a.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}@2x.png',
-            'https://b.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}@2x.png',
-            'https://c.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}@2x.png',
-          ]
-        : [`/apis/admin/map/tiles/${styleName}/{z}/{x}/{y}.png`];
+    const isMapbox = styleName.startsWith('mapbox-');
+    const isDark = styleName === 'night' || styleName === 'mapbox-satellite';
+    let baseTiles;
+    let attribution;
+
+    if (isMapbox) {
+      baseTiles = [`/apis/admin/map/mapbox-tiles/${styleName}/{z}/{x}/{y}.png`];
+      attribution = '© Mapbox • © OpenStreetMap • Live Traffic © TomTom';
+    } else if (styleName === 'voyager') {
+      baseTiles = [
+        'https://a.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}@2x.png',
+        'https://b.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}@2x.png',
+        'https://c.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}@2x.png',
+      ];
+      attribution = '© OpenStreetMap • © CARTO • Live Traffic © TomTom';
+    } else {
+      baseTiles = [`/apis/admin/map/tiles/${styleName}/{z}/{x}/{y}.png`];
+      attribution = '© TomTom Maps & Traffic • © OpenStreetMap';
+    }
 
     return {
       version: 8,
@@ -456,10 +495,7 @@ export class AdminRailwayMapController {
           type: 'raster',
           tiles: baseTiles,
           tileSize: 256,
-          attribution:
-            styleName === 'voyager'
-              ? '© OpenStreetMap • © CARTO • Live Traffic © TomTom'
-              : '© TomTom Maps & Traffic • © OpenStreetMap',
+          attribution,
         },
         'tomtom-traffic-flow': {
           type: 'raster',
@@ -501,7 +537,7 @@ export class AdminRailwayMapController {
 
   _setupGeoJsonLayers() {
     if (!this.map) return;
-    const isDark = this.mapStyle === 'night';
+    const isDark = this.mapStyle === 'night' || this.mapStyle === 'mapbox-satellite';
 
     // 1. Unbroken Full Punjab Railway Track Network
     if (!this.map.getSource('railway-tracks')) {
@@ -1267,8 +1303,24 @@ export class AdminRailwayMapController {
       return;
     }
 
-    if (styleName === 'night' || styleName === 'main' || styleName === 'voyager') {
+    if (styleName.startsWith('mapbox-')) {
+      if (!this.mapboxConfigured) {
+        this._fallbackFromMapboxFailure(
+          'MAPBOX_ACCESS_TOKEN not configured on server. Add MAPBOX_ACCESS_TOKEN in Phatak Env, or using Crisp Street + TomTom Traffic.',
+          false
+        );
+        if (this.activeEngine === 'google' || !this.map) {
+          this._initMapLibre();
+        }
+        return;
+      }
+      this.mapboxAlertMessage = null;
       this.mapStyle = styleName;
+    } else if (styleName === 'night' || styleName === 'main' || styleName === 'voyager') {
+      this.mapStyle = styleName;
+      if (styleName === 'voyager' && this.mapboxAlertMessage === null) {
+        this._clearWarningBannerIfNoErrors();
+      }
     } else {
       this.mapStyle = 'voyager';
     }
@@ -1409,10 +1461,12 @@ export class AdminRailwayMapController {
 
   _clearWarningBannerIfNoErrors() {
     const banner = document.getElementById('mapFallbackBanner');
-    if (banner && !this.tileErrorDetected && !this.googleAlertMessage) {
+    if (banner && !this.tileErrorDetected && !this.googleAlertMessage && !this.mapboxAlertMessage) {
       banner.classList.add('hidden');
     } else if (banner && this.tomtomAlertMessage) {
       this._showBanner('warn', this.tomtomAlertMessage);
+    } else if (banner && this.mapboxAlertMessage) {
+      this._showBanner('warn', this.mapboxAlertMessage);
     } else if (banner && this.googleAlertMessage) {
       this._showBanner('warn', this.googleAlertMessage);
     }

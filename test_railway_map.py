@@ -47,10 +47,15 @@ def test_map_config_and_topology():
     assert cfg_res.status_code == 200, cfg_res.text
     cfg = cfg_res.json()
     assert cfg["status"] == "ok"
+    assert "mapbox_configured" in cfg
     assert "google_maps_configured" in cfg
     assert "Ludhiana" in cfg["available_cities"]
     assert cfg["dataset_summary"]["tracks"] >= 1000
     assert cfg["dataset_summary"]["stations"] >= 300
+
+    mb_health_res = client.get("/apis/admin/map/mapbox-health", headers=headers)
+    assert mb_health_res.status_code == 200, mb_health_res.text
+    assert mb_health_res.json()["status"] in ("ok", "missing_key", "invalid_key", "error")
 
     g_health_res = client.get("/apis/admin/map/google-health", headers=headers)
     assert g_health_res.status_code == 200, g_health_res.text
@@ -81,6 +86,9 @@ def test_map_config_and_topology():
 
     traffic_res = client.get("/apis/admin/map/traffic-tiles/12/2908/1680.png", headers=headers)
     assert traffic_res.status_code in (200, 401, 503)
+
+    mapbox_tile_res = client.get("/apis/admin/map/mapbox-tiles/mapbox-streets/12/2908/1680.png", headers=headers)
+    assert mapbox_tile_res.status_code in (200, 401, 503)
     print("✓ test_map_config_and_topology passed")
 
 

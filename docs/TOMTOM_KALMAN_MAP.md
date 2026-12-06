@@ -3,7 +3,8 @@
 ## 1. Architecture Overview
 
 The `/admin` **Crossing Map** section (accessible directly inside the `/admin` left sidebar navigation) combines:
-- **Google Maps JS API + TomTom Live Traffic (`relative0`)**: Overhead top-down Google MapView (`tilt: 0`, `heading: 0`) collaborated with TomTom live traffic road flow tiles and crowd rings, with automatic fallback to MapLibre Crisp Street (`voyager`) + TomTom Traffic when `GOOGLE_MAPS_API_KEY` is missing or unactivated.
+- **Mapbox Styles API + TomTom Live Traffic (`relative0`) (Server-Side Proxied)**: Crisp Mapbox Streets (`mapbox-streets`), Navigation Day (`mapbox-nav`), and Satellite Streets (`mapbox-satellite`) raster tiles proxied via `/apis/admin/map/mapbox-tiles/*` (`MAPBOX_ACCESS_TOKEN` stays server-side) beneath TomTom live traffic road flow and crowd circles, with automatic fallback to Crisp Street (`voyager`).
+- **Google Maps JS API + TomTom Live Traffic (`relative0`)**: Optional overhead top-down Google MapView (`tilt: 0`, `heading: 0`) collaborated with TomTom live traffic road flow tiles and crowd rings when `GOOGLE_MAPS_API_KEY` is configured with Billing enabled.
 - **TomTom Maps API (Server-Side Proxied)**: Raster base maps (`basic/night` and `basic/main`), `relative0` traffic flow tiles, and Nearby Landmarks POI search, proxied via FastAPI so `TOMTOM_API_KEY` is never exposed in client-side code.
 - **OSM Punjab Railway Topology**: 1,005 railway track polylines, 339 stations, and 1,851 crossings loaded from `data/PunjabRailwayTracks.json` and `data/PunjabRailwayCrossings.json`.
 - **Platform-Independent Telemetry Engine (`static/js/railway/`)**: Pure ES modules with zero DOM dependencies so the exact Kalman math, track snapping, and train-state schemas can be reused directly or ported 1:1 to `SwiftUIMobileApp`.
@@ -16,8 +17,9 @@ Configure the following environment variables on Render / local `.env`:
 
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
-| `GOOGLE_MAPS_API_KEY` | Recommended | `""` | Google Maps Platform key (with Maps JavaScript API enabled) used for Google Maps + TomTom collaborative map mode. |
+| `MAPBOX_ACCESS_TOKEN` | Recommended | `""` | Mapbox Public Access Token (`pk....`) used server-side by `/apis/admin/map/mapbox-tiles/*`. |
 | `TOMTOM_API_KEY` | Recommended | `""` | TomTom Developer API key used server-side by `/apis/admin/map/tiles/*`, `/traffic-tiles/*`, and POI landmarks search. |
+| `GOOGLE_MAPS_API_KEY` | Optional | `""` | Google Maps Platform key (requires Maps JavaScript API + Billing enabled in Google Cloud). |
 | `TRAIN_POLL_INTERVAL_SECONDS` | Optional | `2` | Default WebSocket/polling broadcast interval (clamped `2s`–`30s`). |
 | `LIVE_TRAIN_API_URL` | Optional | `""` | External live train GPS feed URL. Falls back to built-in track-following simulator with injected GPS noise if unset. |
 | `CROWD_API_URL` | Optional | `""` | External station crowd sensor endpoint. Falls back to built-in crowd telemetry simulator if unset. |
@@ -25,7 +27,9 @@ Configure the following environment variables on Render / local `.env`:
 ### Admin Map Backend Endpoints
 
 - `GET /admin`: Serves the unified Admin Control Panel (Registered Users + Left Sidebar **Crossing Map** view).
-- `GET /apis/admin/map/config`: Returns server TomTom status, `google_maps_configured`, `default_style`, available Punjab cities, poll interval, and Kalman parameters.
+- `GET /apis/admin/map/config`: Returns server TomTom status, `mapbox_configured`, `google_maps_configured`, `default_style`, available Punjab cities, poll interval, and Kalman parameters.
+- `GET /apis/admin/map/mapbox-health`: Probes Mapbox Styles API to verify `MAPBOX_ACCESS_TOKEN`.
+- `GET /apis/admin/map/mapbox-tiles/{style}/{z}/{x}/{y}.png`: Authenticated Mapbox raster tile proxy (`mapbox-streets`, `mapbox-nav`, `mapbox-satellite`), cached in memory.
 - `GET /apis/admin/map/google-health`: Probes Google Maps Static API to verify whether `GOOGLE_MAPS_API_KEY` has Maps API activated.
 - `GET /apis/admin/map/tomtom-health`: Actively probes TomTom Map Display API to verify API key validity.
 - `GET /apis/admin/map/tiles/{style}/{z}/{x}/{y}.png`: Authenticated TomTom raster tile proxy (`style` = `night` or `main`), cached in memory.

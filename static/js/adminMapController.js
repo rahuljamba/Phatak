@@ -92,15 +92,17 @@ export class AdminRailwayMapController {
     this.showCrossings = true;
 
     this.punjabNetwork = null;
+    this.showFullPunjab = false;
     this.topology = null;
     this.latestTrains = [];
     this.latestCrowd = [];
+    this.latestCrossingsLive = new Map();
     this.selectedTrainNumber = null;
 
-    // Continuous 60fps linear time-based interpolation per train + city & animated traffic pins
+    // Continuous 60fps linear time-based interpolation per train + city & Phatak live markers
     this.trainMarkers = new Map();
     this.stationMarkers = [];
-    this.crossingMarkers = [];
+    this.crossingMarkerMap = new Map();
     this.landmarkMarkers = [];
     this.trafficAnnotationMarkers = [];
     this.animFrameId = null;
@@ -124,10 +126,8 @@ export class AdminRailwayMapController {
     await this._loadConfig();
     await this._initActiveEngine();
 
-    await Promise.all([
-      this._loadFullPunjabNetwork(),
-      this.loadCityTopology(this.selectedCity),
-    ]);
+    // Load ONLY default city (Dhariwal) on login — All Punjab stays off unless Full Punjab is clicked
+    await this.loadCityTopology(this.selectedCity);
 
     this.connectStream();
     this._startAnimationLoop();
@@ -361,20 +361,20 @@ export class AdminRailwayMapController {
   }
 
   async _loadFullPunjabNetwork() {
+    if (this.punjabNetwork) {
+      if (this.showFullPunjab) this._renderActiveScopeLayers();
+      return;
+    }
     try {
       const net = await this._fetchJson('/apis/admin/map/punjab-network');
       this.punjabNetwork = net;
-      if (this.activeEngine === 'google' && this.googleEngine) {
-        this.googleEngine.renderPunjabNetwork(net);
-      } else if (this.map && this.map.getSource('railway-tracks')) {
-        this._renderPunjabNetworkLayers();
+      if (this.showFullPunjab) {
+        if (this.activeEngine === 'google' && this.googleEngine) {
+          this.googleEngine.renderPunjabNetwork(net);
+        } else {
+          this._renderActiveScopeLayers();
+        }
       }
-      const trkCount = document.getElementById('mapTrackCount');
-      const stCount = document.getElementById('mapStationCount');
-      const crCount = document.getElementById('mapCrossingCount');
-      if (trkCount) trkCount.textContent = `${(net.tracks || []).length} Punjab Tracks`;
-      if (stCount) stCount.textContent = `${(net.stations || []).length} Stations`;
-      if (crCount) crCount.textContent = `${(net.crossings || []).length} Phataks`;
     } catch (err) {
       console.error('Failed loading full Punjab network:', err);
     }
@@ -444,9 +444,7 @@ export class AdminRailwayMapController {
     });
 
     this.map.on('load', async () => {
-      if (this.punjabNetwork && this.map?.getSource('railway-tracks')) {
-        this._renderPunjabNetworkLayers();
-      }
+      this._renderActiveScopeLayers();
       if (this.topology) {
         this._renderCityExtras(this.topology);
       }
@@ -478,15 +476,16 @@ export class AdminRailwayMapController {
     }
     await this._registerMapIcons();
     this._setupGeoJsonLayers();
-    if (this.punjabNetwork) {
-      this._renderPunjabNetworkLayers();
-    }
+    this._renderActiveScopeLayers();
     if (this.topology) {
       this._renderCityExtras(this.topology);
-      this.fitPhataksInView();
+      if (!this.showFullPunjab) this.fitPhataksInView();
     }
     if (this.latestCrowd.length > 0) {
       this._renderCrowdLayer(this.latestCrowd);
+    }
+    if (this.latestCrossingsLive.size > 0) {
+      this._renderCrossingTrafficDots(Array.from(this.latestCrossingsLive.values()));
     }
     if (this.latestTrains.length > 0) {
       this._syncTrainMarkers(this.latestTrains);
@@ -801,6 +800,28 @@ export class AdminRailwayMapController {
       });
     }
 
+    // 3b. Dark Grey Dots Around Each Phatak Showing Road Traffic Density & People Waiting
+    if (!this.map.getSource('crossing-traffic-dots')) {
+      this.map.addSource('crossing-traffic-dots', {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] },
+      });
+      this.map.addLayer({
+        id: 'crossing-traffic-dots-layer',
+        type: 'circle',
+        source: 'crossing-traffic-dots',
+        ...lineSlotProps,
+        paint: {
+          'circle-radius': ['interpolate', ['linear'], ['zoom'], 9, 2.5, 13, 4.5, 16, 6.2],
+          'circle-color': '#374151',
+          'circle-opacity': 0.92,
+          'circle-stroke-width': 1.4,
+          'circle-stroke-color': '#e2e8f0',
+          'circle-stroke-opacity': 0.9,
+        },
+      });
+    }
+
     // 4. All Punjab Level Crossings (Phataks) with Transparent PNG Barrier Gate Icon
     if (!this.map.getSource('punjab-crossings')) {
       this.map.addSource('punjab-crossings', {
@@ -924,12 +945,19 @@ export class AdminRailwayMapController {
     }
   }
 
-  _renderPunjabNetworkLayers() {
-    if (!this.map || !this.punjabNetwork) return;
+  _renderActiveScopeLayers() {
+    if (!this.map) return;
 
     const trackSrc = this.map.getSource('railway-tracks');
+    const stSrc = this.map.getSource('punjab-stations');
+    const crSrc = this.map.getSource('punjab-crossings');
+
+    const activeTracks = this.showFullPunjab && this.punjabNetwork
+      ? this.punjabNetwork.tracks || []
+      : this.topology?.tracks || [];
+
     if (trackSrc) {
-      const features = (this.punjabNetwork.tracks || []).map((t) => ({
+      const features = activeTracks.map((t) => ({
         type: 'Feature',
         properties: { id: t.id, name: t.name },
         geometry: {
@@ -940,52 +968,77 @@ export class AdminRailwayMapController {
       trackSrc.setData({ type: 'FeatureCollection', features });
     }
 
-    const stSrc = this.map.getSource('punjab-stations');
+    const activeStations = this.showFullPunjab && this.punjabNetwork
+      ? this.punjabNetwork.stations || []
+      : [];
     if (stSrc) {
-      const stFeatures = (this.punjabNetwork.stations || []).map((s) => ({
-        type: 'Feature',
-        properties: {
-          code: s.code,
-          name: s.name,
-          city: s.city,
-          platforms: s.platforms,
-          railway_line: s.railway_line,
-        },
-        geometry: {
-          type: 'Point',
-          coordinates: [s.longitude, s.latitude],
-        },
-      }));
-      stSrc.setData({ type: 'FeatureCollection', features: stFeatures });
+      stSrc.setData({
+        type: 'FeatureCollection',
+        features: activeStations.map((s) => ({
+          type: 'Feature',
+          properties: {
+            code: s.code,
+            name: s.name,
+            city: s.city,
+            platforms: s.platforms,
+            railway_line: s.railway_line,
+          },
+          geometry: { type: 'Point', coordinates: [s.longitude, s.latitude] },
+        })),
+      });
     }
 
-    const crSrc = this.map.getSource('punjab-crossings');
+    const activeCrossings = this.showFullPunjab && this.punjabNetwork
+      ? this.punjabNetwork.crossings || []
+      : [];
     if (crSrc) {
-      const crFeatures = (this.punjabNetwork.crossings || []).map((c) => ({
-        type: 'Feature',
-        properties: {
-          id: c.id,
-          local_name: c.local_name,
-          short_name: c.short_name || c.official_lc_no || 'Phatak',
-          official_lc_no: c.official_lc_no || 'LC',
-          city: c.city,
-          status: c.status,
-        },
-        geometry: {
-          type: 'Point',
-          coordinates: [c.longitude, c.latitude],
-        },
-      }));
-      crSrc.setData({ type: 'FeatureCollection', features: crFeatures });
+      crSrc.setData({
+        type: 'FeatureCollection',
+        features: activeCrossings.map((c) => ({
+          type: 'Feature',
+          properties: {
+            id: c.id,
+            local_name: c.local_name,
+            short_name: c.short_name || c.official_lc_no || 'Phatak',
+            official_lc_no: c.official_lc_no || 'LC',
+            city: c.city,
+            status: c.status,
+          },
+          geometry: { type: 'Point', coordinates: [c.longitude, c.latitude] },
+        })),
+      });
     }
 
     if (this.map.getLayer('punjab-crossings-layer')) {
       this.map.setLayoutProperty('punjab-crossings-layer', 'visibility', this.showCrossings ? 'visible' : 'none');
     }
+
+    this._updateScopeCountBadges();
+  }
+
+  _updateScopeCountBadges() {
+    const trkCount = document.getElementById('mapTrackCount');
+    const stCount = document.getElementById('mapStationCount');
+    const crCount = document.getElementById('mapCrossingCount');
+    if (this.showFullPunjab && this.punjabNetwork) {
+      if (trkCount) trkCount.textContent = `${(this.punjabNetwork.tracks || []).length} Punjab Tracks`;
+      if (stCount) stCount.textContent = `${(this.punjabNetwork.stations || []).length} Stations`;
+      if (crCount) crCount.textContent = `${(this.punjabNetwork.crossings || []).length} Phataks`;
+      return;
+    }
+    const cityLabel = this.topology?.city || this.selectedCity;
+    const primaryStations = (this.topology?.stations || []).filter((s) => s.is_primary_city);
+    const stLen = primaryStations.length > 0 ? primaryStations.length : Math.min(1, (this.topology?.stations || []).length);
+    const crLen = (this.topology?.crossings || []).length;
+    const trkLen = (this.topology?.tracks || []).length;
+    if (trkCount) trkCount.textContent = `${trkLen} ${cityLabel} Tracks`;
+    if (stCount) stCount.textContent = `${stLen} Station${stLen === 1 ? '' : 's'}`;
+    if (crCount) crCount.textContent = `${crLen} ${cityLabel} Phataks`;
   }
 
   async loadCityTopology(city) {
     this.selectedCity = city;
+    this.showFullPunjab = false;
     this.stateManager.reset();
     this._clearTrainMarkers();
 
@@ -1003,8 +1056,9 @@ export class AdminRailwayMapController {
         this.googleEngine.flyTo(topo.center.latitude, topo.center.longitude, 13.0);
         this.googleEngine.renderLandmarks(topo.landmarks || []);
       } else if (this.map) {
-        this.fitPhataksInView();
+        this._renderActiveScopeLayers();
         this._renderCityExtras(topo);
+        this.fitPhataksInView();
       }
 
       this._populateQuickSelectors(topo);
@@ -1016,6 +1070,9 @@ export class AdminRailwayMapController {
 
   fitPhataksInView() {
     if (!this.topology) return;
+    this.showFullPunjab = false;
+    if (this.map) this._renderActiveScopeLayers();
+
     const center = this.topology.center;
     if (this.activeEngine === 'google' && this.googleEngine) {
       this.googleEngine.flyTo(center.latitude, center.longitude, 13.4);
@@ -1024,45 +1081,45 @@ export class AdminRailwayMapController {
     if (!this.map || !this.glLib) return;
 
     const allCrossings = this.topology.crossings || [];
-    const localCrossings = allCrossings.filter(
-      (c) => haversineKm(center.latitude, center.longitude, c.latitude, c.longitude) <= 6.5
-    );
-    const points =
-      localCrossings.length >= 2
-        ? localCrossings
-        : allCrossings.length > 0
-          ? allCrossings.slice(0, 20)
-          : [];
+    const primaryStations = (this.topology.stations || []).filter((s) => s.is_primary_city);
+    const fitPoints = [...allCrossings, ...primaryStations];
 
-    if (points.length === 0) {
+    if (fitPoints.length <= 1) {
+      const targetPt = fitPoints[0] || center;
       this.map.flyTo({
-        center: [center.longitude, center.latitude],
-        zoom: 13.4,
-        pitch: this.is3D ? 52 : 0,
-        bearing: this.is3D ? -16 : 0,
-        speed: 1.4,
+        center: [targetPt.longitude, targetPt.latitude],
+        zoom: 14.2,
+        pitch: this.is3D ? 48 : 0,
+        bearing: this.is3D ? -14 : 0,
+        duration: 950,
+        essential: true,
       });
       return;
     }
 
-    const bounds = new this.glLib.LngLatBounds([center.longitude, center.latitude], [center.longitude, center.latitude]);
-    for (const p of points) {
+    const bounds = new this.glLib.LngLatBounds(
+      [fitPoints[0].longitude, fitPoints[0].latitude],
+      [fitPoints[0].longitude, fitPoints[0].latitude]
+    );
+    for (const p of fitPoints) {
       bounds.extend([p.longitude, p.latitude]);
     }
     this.map.fitBounds(bounds, {
-      padding: { top: 72, bottom: 76, left: 52, right: 68 },
-      maxZoom: 14.6,
-      pitch: this.is3D ? 52 : 0,
-      bearing: this.is3D ? -16 : 0,
-      duration: 850,
+      padding: { top: 92, bottom: 96, left: 74, right: 86 },
+      minZoom: 9.2,
+      maxZoom: allCrossings.length <= 3 ? 14.2 : 14.5,
+      pitch: this.is3D ? 48 : 0,
+      bearing: this.is3D ? -14 : 0,
+      duration: 950,
+      essential: true,
     });
   }
 
   _clearCityDomMarkers() {
     for (const m of this.stationMarkers) m.remove();
     this.stationMarkers = [];
-    for (const m of this.crossingMarkers) m.remove();
-    this.crossingMarkers = [];
+    for (const entry of this.crossingMarkerMap.values()) entry.marker.remove();
+    this.crossingMarkerMap.clear();
   }
 
   _renderCityExtras(topo) {
@@ -1074,9 +1131,13 @@ export class AdminRailwayMapController {
     this._clearCityDomMarkers();
     if (!this.map || !this.glLib || !topo) return;
 
-    const stations = topo.stations || [];
+    // Show ONLY the selected city's primary station(s) by default so foreign cities stay hidden
+    const allStations = topo.stations || [];
+    const primaryStations = allStations.filter((s) => s.is_primary_city);
+    const stationsToShow = primaryStations.length > 0 ? primaryStations : allStations.slice(0, 1);
+
     const activeStationCodes = [];
-    for (const s of stations) {
+    for (const s of stationsToShow) {
       activeStationCodes.push(s.code);
       const el = document.createElement('div');
       el.className = 'cursor-pointer select-none flex flex-col items-center';
@@ -1120,52 +1181,28 @@ export class AdminRailwayMapController {
       this.stationMarkers.push(marker);
     }
 
+    // Show ALL Phataks belonging to this city (never clipped — every city crossing fits in view!)
     const activeCrossingIds = [];
     if (this.showCrossings) {
-      const crossings = (topo.crossings || []).slice(0, 75);
+      const crossings = topo.crossings || [];
       for (const c of crossings) {
         activeCrossingIds.push(c.id);
-        const label = c.short_name || c.official_lc_no || 'Phatak';
+        const live = this.latestCrossingsLive.get(c.id) || null;
         const el = document.createElement('div');
         el.className = 'cursor-pointer select-none flex flex-col items-center';
-        el.innerHTML = `
-          <img
-            src="/static/images/phatak_gate.png"
-            alt="${this._escapeHtml(label)}"
-            class="w-8 h-8 object-contain"
-            style="filter: drop-shadow(0 3px 6px rgba(15, 23, 42, 0.55));"
-          />
-          <span class="mt-0.5 px-1.5 py-0.5 rounded bg-amber-950/90 text-amber-200 font-bold text-[9px] shadow whitespace-nowrap border border-amber-500/50">
-            ${this._escapeHtml(label)}
-          </span>
-        `;
+        el.innerHTML = this._buildCrossingPinHtml(c, live);
         el.addEventListener('click', (e) => {
           e.stopPropagation();
-          this._openPopup(
-            [c.longitude, c.latitude],
-            `
-              <div class="text-xs text-slate-900 space-y-1.5 max-w-[235px]">
-                <div class="flex items-center space-x-2">
-                  <img src="/static/images/phatak_gate.png" class="w-10 h-10 object-contain shrink-0" />
-                  <div>
-                    <div class="font-extrabold text-amber-800 leading-tight">${this._escapeHtml(c.local_name || label)}</div>
-                    <div class="text-[10px] text-slate-600">${this._escapeHtml(c.official_lc_no || '')} • ${this._escapeHtml(c.city || '')}</div>
-                  </div>
-                </div>
-                <div class="text-[11px]"><span class="font-semibold">Gate Type:</span> ${this._escapeHtml(c.status || 'Manned')}</div>
-                <div class="text-[10px] text-emerald-700 font-semibold">Live Mapbox + TomTom Traffic visible on roads</div>
-              </div>
-            `
-          );
+          const currentLive = this.latestCrossingsLive.get(c.id) || live;
+          this._openCrossingPopup(c, currentLive);
         });
         const marker = new this.glLib.Marker({ element: el, anchor: 'center' })
           .setLngLat([c.longitude, c.latitude])
           .addTo(this.map);
-        this.crossingMarkers.push(marker);
+        this.crossingMarkerMap.set(c.id, { marker, el, crossing: c });
       }
     }
 
-    // Prevent duplicate icons where WebGL Punjab symbol layer overlaps active-city DOM markers
     try {
       if (this.map.getLayer('punjab-stations-layer')) {
         this.map.setFilter('punjab-stations-layer', ['!', ['in', ['get', 'code'], ['literal', activeStationCodes]]]);
@@ -1174,6 +1211,148 @@ export class AdminRailwayMapController {
         this.map.setFilter('punjab-crossings-layer', ['!', ['in', ['get', 'id'], ['literal', activeCrossingIds]]]);
       }
     } catch (_) {}
+  }
+
+  _buildCrossingPinHtml(c, live) {
+    const label = c.short_name || c.official_lc_no || 'Phatak';
+    const sk = live?.status_key || 'OPEN';
+    const isMovingAlert = sk === 'CLOSED' || sk === 'CLOSING_SOON';
+
+    let statusBg = 'bg-emerald-600/95 border-emerald-200/80 text-white';
+    let statusIcon = '🟢';
+    let statusText = live?.status_label || 'Open';
+    if (sk === 'CLOSED') {
+      statusBg = 'bg-red-600/95 border-white text-white';
+      statusIcon = '🔴';
+      statusText = 'CLOSED';
+    } else if (sk === 'CLOSING_SOON') {
+      statusBg = 'bg-amber-500/95 border-amber-100 text-slate-950';
+      statusIcon = '🟡';
+      statusText = 'CLOSE SOON';
+    } else if (sk === 'UNAVAILABLE') {
+      statusBg = 'bg-slate-500/95 border-slate-300 text-white';
+      statusIcon = '⚫';
+      statusText = 'UNAVAILABLE';
+    }
+
+    const dotCount = Math.max(0, Math.min(6, live?.dot_count ?? 2));
+    const darkGreyDots =
+      dotCount > 0
+        ? Array.from({ length: dotCount }, () => '<span class="w-1.5 h-1.5 rounded-full bg-slate-600 border border-slate-300/80 inline-block"></span>').join('')
+        : '<span class="w-1.5 h-1.5 rounded-full bg-slate-500 inline-block"></span>';
+    const peopleText = live?.people_count != null ? `👥 ${live.people_count}` : 'N/A';
+    const trafficShort =
+      live?.traffic_level === 'high'
+        ? 'Heavy'
+        : live?.traffic_level === 'medium'
+          ? 'Med'
+          : live?.traffic_level === 'unavailable'
+            ? 'N/A'
+            : 'Low';
+
+    return `
+      <div class="flex flex-col items-center">
+        <!-- 1. Phatak Status First (Moving Alert when Closed / Closing Soon) -->
+        <div class="${isMovingAlert ? 'traffic-pin-bob' : ''} flex flex-col items-center mb-0.5">
+          <div class="px-1.5 py-0.5 rounded-full border shadow-lg text-[9px] font-extrabold whitespace-nowrap flex items-center space-x-1 ${statusBg}">
+            <span>${statusIcon}</span>
+            <span>${this._escapeHtml(statusText)}</span>
+          </div>
+          ${sk === 'CLOSED' ? '<div class="w-0 h-0 border-l-[4px] border-l-transparent border-r-[4px] border-r-transparent border-t-[6px] border-t-red-600 -mt-0.5"></div>' : ''}
+        </div>
+
+        <!-- 2. Transparent Phatak Gate PNG Icon -->
+        <img
+          src="/static/images/phatak_gate.png"
+          alt="${this._escapeHtml(label)}"
+          class="w-8 h-8 object-contain"
+          style="filter: drop-shadow(0 3px 6px rgba(15, 23, 42, 0.6));"
+        />
+
+        <!-- 3. Single-line Phatak Name + Dark Grey Dots Traffic & People Count -->
+        <span class="mt-0.5 px-1.5 py-0.5 rounded bg-amber-950/90 text-amber-200 font-bold text-[9px] shadow whitespace-nowrap border border-amber-500/50">
+          ${this._escapeHtml(label)}
+        </span>
+        <div class="mt-0.5 px-1.5 py-0.5 rounded-full bg-slate-800/95 border border-slate-500/70 text-slate-200 text-[8.5px] font-bold flex items-center space-x-1 shadow whitespace-nowrap">
+          <span class="inline-flex items-center space-x-0.5">${darkGreyDots}</span>
+          <span>${peopleText} • ${trafficShort}</span>
+        </div>
+      </div>
+    `;
+  }
+
+  _openCrossingPopup(c, live) {
+    const label = c.short_name || c.official_lc_no || 'Phatak';
+    const statusText = live?.status_label || 'Open';
+    const statusColor = live?.color_hex || '#10B981';
+    const trafficText = live?.traffic_label || 'Low Traffic';
+    const peopleText = live?.people_count != null ? `${live.people_count} people nearby` : 'Unavailable';
+    const etaHtml = live?.nearest_train
+      ? `<div class="text-[10px] text-slate-700"><span class="font-semibold">Nearest Train:</span> ${this._escapeHtml(live.nearest_train)}${live.eta_minutes != null ? ` (~${live.eta_minutes} min)` : ''}</div>`
+      : '';
+
+    this._openPopup(
+      [c.longitude, c.latitude],
+      `
+        <div class="text-xs text-slate-900 space-y-1.5 max-w-[245px]">
+          <div class="flex items-center space-x-2">
+            <img src="/static/images/phatak_gate.png" class="w-10 h-10 object-contain shrink-0" />
+            <div>
+              <div class="font-extrabold text-amber-800 leading-tight">${this._escapeHtml(c.local_name || label)}</div>
+              <div class="text-[10px] text-slate-600">${this._escapeHtml(c.official_lc_no || '')} • ${this._escapeHtml(c.city || '')}</div>
+            </div>
+          </div>
+          <div class="px-2 py-0.5 rounded font-extrabold text-[11px] inline-block" style="background:${statusColor}22;color:${statusColor}">
+            Gate Status: ${this._escapeHtml(statusText)}
+          </div>
+          <div class="text-[11px] flex items-center space-x-1.5">
+            <span class="w-2.5 h-2.5 rounded-full bg-slate-700 inline-block"></span>
+            <span><strong>Traffic:</strong> ${this._escapeHtml(trafficText)} (${this._escapeHtml(peopleText)})</span>
+          </div>
+          ${etaHtml}
+          <div class="text-[10px] text-slate-500">Gate Type: ${this._escapeHtml(c.status || 'Manned')}</div>
+        </div>
+      `
+    );
+  }
+
+  _updateCrossingLiveMarkers(crossingsLive) {
+    if (!Array.isArray(crossingsLive)) return;
+    for (const item of crossingsLive) {
+      this.latestCrossingsLive.set(item.crossing_id, item);
+      const entry = this.crossingMarkerMap.get(item.crossing_id);
+      if (entry) {
+        entry.el.innerHTML = this._buildCrossingPinHtml(entry.crossing, item);
+      }
+    }
+    this._renderCrossingTrafficDots(crossingsLive);
+  }
+
+  _renderCrossingTrafficDots(crossingsLive) {
+    if (!this.map) return;
+    const src = this.map.getSource('crossing-traffic-dots');
+    if (!src) return;
+    const features = [];
+    for (const item of crossingsLive || []) {
+      const count = Math.max(0, Math.min(8, item.dot_count || 0));
+      for (let i = 0; i < count; i++) {
+        const angle = (i / Math.max(1, count)) * Math.PI * 2 + (i % 2) * 0.35;
+        const radiusDegLat = 0.00045 + (i % 3) * 0.00022;
+        const radiusDegLon = 0.00055 + (i % 3) * 0.00025;
+        features.push({
+          type: 'Feature',
+          properties: { crossing_id: item.crossing_id, traffic_level: item.traffic_level },
+          geometry: {
+            type: 'Point',
+            coordinates: [
+              item.longitude + Math.cos(angle) * radiusDegLon,
+              item.latitude + Math.sin(angle) * radiusDegLat,
+            ],
+          },
+        });
+      }
+    }
+    src.setData({ type: 'FeatureCollection', features });
   }
 
   _renderLandmarkMarkers(landmarks) {
@@ -1258,6 +1437,8 @@ export class AdminRailwayMapController {
       return;
     }
     if (!this.map) return;
+    // Keep station crowd halos intact (no moving red pin on stations — moved to Phataks!)
+    this._clearTrafficAnnotationMarkers();
     const src = this.map.getSource('station-crowd-halos');
     if (src) {
       const features = (crowdItems || []).map((c) => ({
@@ -1274,7 +1455,6 @@ export class AdminRailwayMapController {
       }));
       src.setData({ type: 'FeatureCollection', features });
     }
-    this._renderTrafficAnnotationPins(crowdItems || []);
   }
 
   // ==========================================================================
@@ -1364,6 +1544,7 @@ export class AdminRailwayMapController {
     const cityTracks = this.topology?.tracks || this.punjabNetwork?.tracks || [];
     const rawTrains = payload.trains || [];
     const crowdItems = payload.crowd || [];
+    const crossingsLive = payload.crossings_live || [];
     const health = payload.feed_health || {};
 
     if (health.train_feed_status === 'unavailable') {
@@ -1393,6 +1574,7 @@ export class AdminRailwayMapController {
 
     this._syncTrainMarkers(normalizedTrains);
     this._renderCrowdLayer(crowdItems);
+    this._updateCrossingLiveMarkers(crossingsLive);
     this._updateSelectedTrainRouteHighlight();
     this._populateTrainJumpSelect();
 
@@ -1661,10 +1843,13 @@ export class AdminRailwayMapController {
     this.fitPhataksInView();
   }
 
-  zoomFullPunjab() {
+  async zoomFullPunjab() {
+    this.showFullPunjab = true;
+    await this._loadFullPunjabNetwork();
     if (this.activeEngine === 'google' && this.googleEngine) {
       this.googleEngine.flyTo(31.1471, 75.3412, 7.4);
     } else if (this.map) {
+      this._renderActiveScopeLayers();
       this.map.flyTo({
         center: [75.3412, 31.1471],
         zoom: 7.4,

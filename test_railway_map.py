@@ -63,6 +63,14 @@ def test_map_config_and_topology():
     assert g_health_res.status_code == 200, g_health_res.text
     assert g_health_res.json()["status"] in ("ok", "missing_key", "not_activated", "error")
 
+    topo_dh_res = client.get("/apis/admin/map/topology?city=Dhariwal", headers=headers)
+    assert topo_dh_res.status_code == 200, topo_dh_res.text
+    topo_dh = topo_dh_res.json()
+    assert topo_dh["city"] == "Dhariwal"
+    assert len(topo_dh["crossings"]) == 5
+    assert all((c.get("city") or "").lower() == "dhariwal" for c in topo_dh["crossings"])
+    assert len(topo_dh["tracks"]) > 0
+
     topo_res = client.get("/apis/admin/map/topology?city=Ludhiana", headers=headers)
     assert topo_res.status_code == 200, topo_res.text
     topo = topo_res.json()
@@ -105,6 +113,10 @@ def test_live_trains_crowd_and_fallbacks():
     assert len(data["trains"]) >= 1
     assert len(data["crowd"]) >= 1
     assert any(c["color"] == "red" for c in data["crowd"])
+    assert "crossings_live" in data
+    assert len(data["crossings_live"]) == 5
+    assert all(cl["status_key"] in ("OPEN", "CLOSED", "CLOSING_SOON", "UNAVAILABLE") for cl in data["crossings_live"])
+    assert all("dot_count" in cl and "traffic_level" in cl for cl in data["crossings_live"])
     sample_train = data["trains"][0]
     assert "raw_latitude" in sample_train
     assert "raw_longitude" in sample_train
@@ -116,6 +128,7 @@ def test_live_trains_crowd_and_fallbacks():
     crowd_data = crowd_na.json()
     assert crowd_data["feed_health"]["crowd_feed_status"] == "unavailable"
     assert all(c["color"] == "gray" for c in crowd_data["crowd"])
+    assert all(cl["status_key"] == "UNAVAILABLE" for cl in crowd_data["crossings_live"])
 
     # Train offline fallback simulation
     train_off = client.get("/apis/admin/map/live?city=Ludhiana&simulate_train_offline=true", headers=headers)

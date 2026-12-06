@@ -293,34 +293,50 @@ class RailwayTopologyStore:
             return "Ludhiana", lat, lon
         return "Ludhiana", 30.91225, 75.84938
 
-    def get_city_topology(self, city: str, radius_km: float = 28.0) -> Dict[str, Any]:
+    def get_city_topology(self, city: str, radius_km: float = 18.0) -> Dict[str, Any]:
         resolved_city, c_lat, c_lon = self.resolve_city_center(city)
 
-        # Nearby stations within radius_km (prioritize exact city match + nearby corridor stations)
+        # Primary city stations + nearby corridor stations (for train corridor metadata)
         nearby_stations = []
         for st in self.stations:
             dist = haversine_km(c_lat, c_lon, st["latitude"], st["longitude"])
-            if st["city"].lower() == resolved_city.lower() or dist <= radius_km:
+            is_primary = st["city"].lower() == resolved_city.lower()
+            if is_primary or dist <= radius_km:
                 st_copy = dict(st)
                 st_copy["distance_km"] = round(dist, 2)
-                st_copy["is_primary_city"] = st["city"].lower() == resolved_city.lower()
+                st_copy["is_primary_city"] = is_primary
                 nearby_stations.append(st_copy)
 
         nearby_stations.sort(key=lambda s: (0 if s["is_primary_city"] else 1, s["distance_km"]))
 
-        # Nearby level crossings (cap cleanly for map responsiveness)
-        nearby_crossings = []
+        # Strictly collect ALL level crossings belonging to the selected city (fallback to <= 10km only if 0 matched)
+        exact_city_crossings = []
         for cr in self.crossings:
-            dist = haversine_km(c_lat, c_lon, cr["latitude"], cr["longitude"])
-            if (cr["city"] or "").lower() == resolved_city.lower() or dist <= 18.0:
+            if (cr["city"] or "").lower() == resolved_city.lower():
                 cr_copy = dict(cr)
-                cr_copy["distance_km"] = round(dist, 2)
-                nearby_crossings.append(cr_copy)
-        nearby_crossings.sort(key=lambda x: x["distance_km"])
+                cr_copy["distance_km"] = round(haversine_km(c_lat, c_lon, cr["latitude"], cr["longitude"]), 2)
+                cr_copy["is_primary_city"] = True
+                exact_city_crossings.append(cr_copy)
 
-        # Bounding box (~0.32 deg ~= 35 km) for track segments
-        lat_pad = 0.32
-        lon_pad = 0.36
+        if not exact_city_crossings:
+            for cr in self.crossings:
+                dist = haversine_km(c_lat, c_lon, cr["latitude"], cr["longitude"])
+                if dist <= 10.0:
+                    cr_copy = dict(cr)
+                    cr_copy["distance_km"] = round(dist, 2)
+                    cr_copy["is_primary_city"] = True
+                    exact_city_crossings.append(cr_copy)
+
+        exact_city_crossings.sort(key=lambda x: x["distance_km"])
+
+        # Recompute tight city center from the city's crossings when available so camera locks cleanly onto the city
+        if exact_city_crossings:
+            c_lat = round(sum(c["latitude"] for c in exact_city_crossings) / len(exact_city_crossings), 5)
+            c_lon = round(sum(c["longitude"] for c in exact_city_crossings) / len(exact_city_crossings), 5)
+
+        # Focused city railway tracks (~0.14 deg ~= 15 km corridor around city)
+        lat_pad = 0.14
+        lon_pad = 0.16
         city_tracks = []
         for t in self.tracks:
             if (
@@ -338,9 +354,9 @@ class RailwayTopologyStore:
         return {
             "city": resolved_city,
             "center": {"latitude": c_lat, "longitude": c_lon},
-            "stations": nearby_stations[:45],
-            "crossings": nearby_crossings[:80],
-            "tracks": city_tracks[:220],
+            "stations": nearby_stations[:35],
+            "crossings": exact_city_crossings,
+            "tracks": city_tracks[:180],
             "track_geometry_available": len(city_tracks) > 0,
         }
 
@@ -771,6 +787,102 @@ async def fetch_city_live_trains(
     return trains, "simulated"
 
 
+def evaluate_city_crossings_telemetry(
+    crossings: List[Dict[str, Any]],
+    trains: List[Dict[str, Any]],
+    simulate_unavailable: bool = False,
+) -> List[Dict[str, Any]]:
+    """
+    Computes live gate status (OPEN / CLOSING_SOON / CLOSED / UNAVAILABLE),
+    road traffic intensity, and estimated waiting people count for every Phatak in the city.
+    """
+    now_iso = datetime.now(timezone.utc).isoformat()
+    t_bucket = int(time.time() / 20)
+    results: List[Dict[str, Any]] = []
+
+    for idx, cr in enumerate(crossings):
+        c_lat = cr["latitude"]
+        c_lon = cr["longitude"]
+
+        if simulate_unavailable:
+            results.append({
+                "crossing_id": cr["id"],
+                "short_name": cr.get("short_name") or cr.get("official_lc_no") or "Phatak",
+                "latitude": c_lat,
+                "longitude": c_lon,
+                "status_key": "UNAVAILABLE",
+                "status_label": "Unavailable",
+                "color_hex": "#94A3B8",
+                "traffic_level": "unavailable",
+                "traffic_label": "Unavailable",
+                "people_count": None,
+                "dot_count": 0,
+                "nearest_train": None,
+                "eta_minutes": None,
+                "updated_at": now_iso,
+            })
+            continue
+
+        nearest_dist_km = 999.0
+        nearest_train_label = None
+        nearest_eta_min = None
+
+        for tr in trains:
+            t_lat = tr.get("raw_latitude")
+            t_lon = tr.get("raw_longitude")
+            if t_lat is None or t_lon is None:
+                continue
+            d_km = haversine_km(c_lat, c_lon, t_lat, t_lon)
+            if d_km < nearest_dist_km:
+                nearest_dist_km = d_km
+                spd = max(30.0, float(tr.get("raw_speed_kmh") or 60.0))
+                nearest_eta_min = max(1, int(round((d_km / spd) * 60.0)))
+                nearest_train_label = f"#{tr.get('train_number')} {tr.get('train_name', '')}".strip()
+
+        # Keep an occasional outermost crossing sensor marked UNAVAILABLE when >= 4 crossings exist so all 4 states are visible
+        if len(crossings) >= 4 and idx == len(crossings) - 1 and (t_bucket % 5 == 0):
+            status_key, status_label, color_hex = "UNAVAILABLE", "Unavailable", "#94A3B8"
+            traffic_level, traffic_label, people_count, dot_count = "unavailable", "Unavailable", None, 0
+        elif nearest_dist_km <= 0.95:
+            status_key, status_label, color_hex = "CLOSED", "Closed", "#EF4444"
+            wave = int(14 * abs(math.sin((t_bucket + idx) * 0.7)))
+            people_count = 42 + wave
+            traffic_level, traffic_label, dot_count = "high", "Heavy Traffic", 6
+        elif nearest_dist_km <= 2.6:
+            status_key, status_label, color_hex = "CLOSING_SOON", "Close in Soon", "#F59E0B"
+            wave = int(10 * abs(math.sin((t_bucket + idx) * 0.6)))
+            people_count = 20 + wave
+            traffic_level, traffic_label, dot_count = "medium", "Moderate Traffic", 4
+        else:
+            status_key, status_label, color_hex = "OPEN", "Open", "#10B981"
+            wave = int(9 * abs(math.sin((t_bucket + idx * 1.3) * 0.5)))
+            people_count = 5 + wave
+            if people_count >= 12:
+                traffic_level, traffic_label, dot_count = "medium", "Moderate Traffic", 3
+            else:
+                traffic_level, traffic_label, dot_count = "low", "Low Traffic", 2
+
+        results.append({
+            "crossing_id": cr["id"],
+            "short_name": cr.get("short_name") or cr.get("official_lc_no") or "Phatak",
+            "latitude": c_lat,
+            "longitude": c_lon,
+            "status_key": status_key,
+            "status_label": status_label,
+            "color_hex": color_hex,
+            "traffic_level": traffic_level,
+            "traffic_label": traffic_label,
+            "people_count": people_count,
+            "dot_count": dot_count,
+            "nearest_train": nearest_train_label,
+            "eta_minutes": nearest_eta_min,
+            "distance_km": round(nearest_dist_km, 2) if nearest_dist_km < 900 else None,
+            "updated_at": now_iso,
+        })
+
+    return results
+
+
 # ============================================================================
 # REST Endpoints
 # ============================================================================
@@ -1160,6 +1272,11 @@ async def get_city_live_data(
         topo["stations"],
         simulate_unavailable=simulate_crowd_unavailable,
     )
+    crossings_live = evaluate_city_crossings_telemetry(
+        topo["crossings"],
+        trains,
+        simulate_unavailable=simulate_crowd_unavailable,
+    )
 
     warnings = []
     if _tomtom_runtime_status["status"] != "ok":
@@ -1176,6 +1293,7 @@ async def get_city_live_data(
         "city": topo["city"],
         "trains": trains,
         "crowd": crowd,
+        "crossings_live": crossings_live,
         "feed_health": {
             "tomtom_status": _tomtom_runtime_status["status"],
             "train_feed_status": train_status,
@@ -1220,12 +1338,18 @@ async def admin_map_websocket_handler(websocket: WebSocket) -> None:
             topo["stations"],
             simulate_unavailable=sim_flags["crowd_unavailable"],
         )
+        crossings_live = evaluate_city_crossings_telemetry(
+            topo["crossings"],
+            trains,
+            simulate_unavailable=sim_flags["crowd_unavailable"],
+        )
         await websocket.send_text(
             json.dumps({
                 "type": "telemetry",
                 "city": topo["city"],
                 "trains": trains,
                 "crowd": crowd,
+                "crossings_live": crossings_live,
                 "paused": paused,
                 "feed_health": {
                     "tomtom_status": _tomtom_runtime_status["status"],

@@ -778,24 +778,30 @@ export class AdminRailwayMapController {
       });
     }
 
-    // 3. TomTom Crowd & Traffic Circles Around Stations (with Moving Annotation Pins for Red!)
+    // 3. Phatak Status Halo Circles (Open=Green, Close Soon=Yellow, Closed=Red, Unavailable=Gray) — NO circles on Stations!
     if (!this.map.getSource('station-crowd-halos')) {
       this.map.addSource('station-crowd-halos', {
         type: 'geojson',
         data: { type: 'FeatureCollection', features: [] },
       });
+    }
+    if (!this.map.getSource('phatak-status-halos')) {
+      this.map.addSource('phatak-status-halos', {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] },
+      });
       this.map.addLayer({
-        id: 'station-crowd-halo-fill',
+        id: 'phatak-status-halo-fill',
         type: 'circle',
-        source: 'station-crowd-halos',
+        source: 'phatak-status-halos',
         ...lineSlotProps,
         paint: {
-          'circle-radius': ['interpolate', ['linear'], ['zoom'], 8, 16, 12, 30, 16, 48],
+          'circle-radius': ['interpolate', ['linear'], ['zoom'], 8, 14, 12, 24, 16, 38],
           'circle-color': ['get', 'color_hex'],
-          'circle-opacity': 0.28,
-          'circle-stroke-width': 2.8,
+          'circle-opacity': 0.24,
+          'circle-stroke-width': 2.6,
           'circle-stroke-color': ['get', 'color_hex'],
-          'circle-stroke-opacity': 0.95,
+          'circle-stroke-opacity': 0.92,
         },
       });
     }
@@ -1330,6 +1336,26 @@ export class AdminRailwayMapController {
 
   _renderCrossingTrafficDots(crossingsLive) {
     if (!this.map) return;
+
+    // 1. Colored Open / Close Soon / Closed / Unavailable circle halos around each Phatak (NOT on Railway Stations!)
+    const haloSrc = this.map.getSource('phatak-status-halos');
+    if (haloSrc) {
+      const haloFeatures = (crossingsLive || []).map((item) => ({
+        type: 'Feature',
+        properties: {
+          crossing_id: item.crossing_id,
+          status_key: item.status_key,
+          color_hex: item.color_hex || '#10B981',
+        },
+        geometry: {
+          type: 'Point',
+          coordinates: [item.longitude, item.latitude],
+        },
+      }));
+      haloSrc.setData({ type: 'FeatureCollection', features: haloFeatures });
+    }
+
+    // 2. Dark Grey Dots around each Phatak representing road traffic & people waiting
     const src = this.map.getSource('crossing-traffic-dots');
     if (!src) return;
     const features = [];
@@ -1432,28 +1458,16 @@ export class AdminRailwayMapController {
   }
 
   _renderCrowdLayer(crowdItems) {
+    // Keep Railway Stations free of red/colored traffic circles (moved to Phataks!)
+    this._clearTrafficAnnotationMarkers();
     if (this.activeEngine === 'google' && this.googleEngine) {
-      this.googleEngine.renderCrowdCircles(crowdItems || []);
+      this.googleEngine.renderCrowdCircles([]);
       return;
     }
     if (!this.map) return;
-    // Keep station crowd halos intact (no moving red pin on stations — moved to Phataks!)
-    this._clearTrafficAnnotationMarkers();
     const src = this.map.getSource('station-crowd-halos');
     if (src) {
-      const features = (crowdItems || []).map((c) => ({
-        type: 'Feature',
-        properties: {
-          station_code: c.station_code,
-          color_hex: c.color_hex || '#94A3B8',
-          level: c.level,
-        },
-        geometry: {
-          type: 'Point',
-          coordinates: [c.longitude, c.latitude],
-        },
-      }));
-      src.setData({ type: 'FeatureCollection', features });
+      src.setData({ type: 'FeatureCollection', features: [] });
     }
   }
 

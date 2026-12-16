@@ -90,7 +90,7 @@ def test_map_config_and_topology():
     assert len(net["crossings"][0]["short_name"]) <= 22
 
     # Static map photo markers must resolve
-    for img_path in ("/static/images/phatak_gate.png", "/static/images/old_station.png", "/static/images/indian_train.png"):
+    for img_path in ("/static/images/phatak_gate.png", "/static/images/old_station.png", "/static/images/old_train.svg"):
         img_res = client.get(img_path)
         assert img_res.status_code == 200, img_path
 

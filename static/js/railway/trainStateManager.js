@@ -79,7 +79,11 @@ export class TrainStateManager {
       return null;
     }
 
-    const displayPos = nextKalman.trackLocation || nextKalman.filteredLocation;
+    // Keep visual train position strictly sticky on nearest track polyline geometry
+    const displayPos =
+      nextKalman.trackMatch?.rawProjectedLocation ||
+      nextKalman.trackLocation ||
+      nextKalman.filteredLocation;
 
     // Speed smoothing: blend Kalman velocity with reported speed if track velocity was just initialized
     const speedKmh =

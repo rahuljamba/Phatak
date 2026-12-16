@@ -580,7 +580,7 @@ export class GoogleTomTomMapEngine {
     this.infoWindow.setContent(`
       <div style="font-family:sans-serif;max-width:240px;color:#0f172a;">
         <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px;">
-          <img src="/static/images/indian_train.png" style="width:40px;height:40px;border-radius:8px;object-fit:cover;border:1px solid #dc2626;" />
+          <img src="/static/images/old_train.svg" style="width:40px;height:40px;border-radius:8px;object-fit:contain;border:1px solid #dc2626;" />
           <div>
             <div style="font-weight:800;color:#b91c1c;font-size:12px;">🚆 #${tr.trainNumber} • ${tr.trainName}</div>
             <div style="font-size:11px;color:#475569;">${tr.routeStatus}</div>

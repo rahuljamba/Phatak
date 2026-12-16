@@ -7,11 +7,12 @@
  * - TomTom Live Road Traffic Flow ('relative0') + Station Crowd Halos
  * - Moving / Bouncing Traffic Annotation Pins on every Red Traffic Circle
  * - Custom Phatak (/static/images/phatak_gate.png), Station (/static/images/old_station.png),
- *   and Direction-Facing Express Train (/static/images/indian_train.png) icons
+ *   and Direction-Facing Express Train (/static/images/old_train.svg) icons
  * - Auto-fit Phataks inside MapView, defaulting to Dhariwal
  */
 
 import { TrainStateManager } from './railway/trainStateManager.js';
+import { projectPointOntoSegment } from './railway/geoUtils.js';
 import { GoogleTomTomMapEngine } from './googleTomTomMap.js';
 
 function haversineKm(lat1, lon1, lat2, lon2) {
@@ -1904,7 +1905,7 @@ export class AdminRailwayMapController {
     if (!this.map) return;
 
     const nowMs = performance.now();
-    const glideDurationMs = Math.max(1200, this.pollIntervalSec * 1000 * 1.05);
+    const glideDurationMs = Math.max(1600, this.pollIntervalSec * 1000 * 1.05);
     const activeIds = new Set();
 
     for (const tr of trains) {
@@ -1913,7 +1914,11 @@ export class AdminRailwayMapController {
       if (!pos) continue;
 
       const isSelected = tr.trainNumber === this.selectedTrainNumber;
-      const lngLat = [pos.longitude, pos.latitude];
+      const snappedTarget = this._snapLngLatToTrainRoute(
+        pos.longitude,
+        pos.latitude,
+        tr.routeCoordinates
+      );
 
       let entry = this.trainMarkers.get(tr.trainNumber);
       if (!entry) {
@@ -1923,32 +1928,32 @@ export class AdminRailwayMapController {
         el.addEventListener('click', (e) => {
           e.stopPropagation();
           this.selectTrain(tr.trainNumber, false);
-          this._openTrainPopup(tr, entry?.currentLngLat || lngLat);
+          this._openTrainPopup(entry?.train || tr, entry?.currentLngLat || snappedTarget);
         });
 
         const marker = new (this.glLib || maplibregl).Marker({ element: el, anchor: 'center' })
-          .setLngLat(lngLat)
+          .setLngLat(snappedTarget)
           .addTo(this.map);
 
         entry = {
           marker,
           el,
           train: tr,
-          startLngLat: [...lngLat],
-          currentLngLat: [...lngLat],
-          targetLngLat: [...lngLat],
+          startLngLat: [...snappedTarget],
+          currentLngLat: [...snappedTarget],
+          targetLngLat: [...snappedTarget],
           startTimeMs: nowMs,
           durationMs: glideDurationMs,
         };
         this.trainMarkers.set(tr.trainNumber, entry);
       } else {
-        // Set start = where marker smoothly is RIGHT NOW, and glide evenly over full poll window!
+        // Set start = where marker smoothly is RIGHT NOW, and glide evenly without flickering DOM
         entry.startLngLat = [...entry.currentLngLat];
-        entry.targetLngLat = [...lngLat];
+        entry.targetLngLat = [...snappedTarget];
         entry.startTimeMs = nowMs;
         entry.durationMs = glideDurationMs;
         entry.train = tr;
-        entry.el.innerHTML = this._buildTrainPhotoMarkerHtml(tr, isSelected);
+        this._updateTrainMarkerElement(entry.el, tr, isSelected);
       }
     }
 
@@ -1960,34 +1965,77 @@ export class AdminRailwayMapController {
     }
   }
 
-  _buildTrainPhotoMarkerHtml(tr, isSelected) {
-    const selectedOutline = isSelected ? 'drop-shadow(0 0 8px rgba(251, 191, 36, 0.95))' : 'drop-shadow(0 4px 8px rgba(15, 23, 42, 0.6))';
+  _snapLngLatToTrainRoute(lng, lat, routeCoords) {
+    if (!Array.isArray(routeCoords) || routeCoords.length < 2) {
+      return [lng, lat];
+    }
+    let best = null;
+    for (let i = 0; i < routeCoords.length - 1; i++) {
+      const a = routeCoords[i];
+      const b = routeCoords[i + 1];
+      const proj = projectPointOntoSegment(lat, lng, a[0], a[1], b[0], b[1]);
+      if (!best || proj.distanceMeters < best.distanceMeters) {
+        best = proj;
+      }
+    }
+    return best ? [best.longitude, best.latitude] : [lng, lat];
+  }
+
+  _getTrainVisualTransforms(tr, isSelected) {
+    const selectedOutline = isSelected
+      ? 'drop-shadow(0 0 8px rgba(251, 191, 36, 0.95))'
+      : 'drop-shadow(0 3px 6px rgba(15, 23, 42, 0.45))';
     const normBearing = (((tr.bearingDeg || 0) % 360) + 360) % 360;
-    // Uploaded locomotive is transparent PNG facing RIGHT (90° East). Flip horizontally for Westward travel so train stays upright & nose faces direction!
+    // old_train.svg faces LEFT (270° West) in 3/4 view. Flip horizontally for Eastward travel so train stays upright & nose faces direction!
     const trainImgTransform =
       normBearing > 180
-        ? `rotate(${Math.round(normBearing - 270)}deg) scaleX(-1)`
-        : `rotate(${Math.round(normBearing - 90)}deg)`;
+        ? `rotate(${Math.round(normBearing - 270)}deg)`
+        : `scaleX(-1) rotate(${Math.round(90 - normBearing)}deg)`;
     const arrowDir = Math.round(normBearing);
+    return { selectedOutline, trainImgTransform, arrowDir };
+  }
+
+  _updateTrainMarkerElement(el, tr, isSelected) {
+    if (!el) return;
+    const { selectedOutline, trainImgTransform, arrowDir } = this._getTrainVisualTransforms(tr, isSelected);
+    const imgEl = el.querySelector('[data-train-img]');
+    const arrowEl = el.querySelector('[data-train-arrow]');
+    const labelEl = el.querySelector('[data-train-label]');
+    if (imgEl) {
+      imgEl.style.transform = trainImgTransform;
+      imgEl.style.filter = selectedOutline;
+    }
+    if (arrowEl) {
+      arrowEl.style.transform = `rotate(${arrowDir}deg)`;
+      arrowEl.title = `Heading ${arrowDir}° (${tr.directionLabel || ''})`;
+    }
+    if (labelEl) {
+      labelEl.textContent = `${tr.trainNumber} • ${Math.round(tr.speedKmh)} km/h • ${tr.directionLabel || ''}`;
+    }
+  }
+
+  _buildTrainPhotoMarkerHtml(tr, isSelected) {
+    const { selectedOutline, trainImgTransform, arrowDir } = this._getTrainVisualTransforms(tr, isSelected);
 
     return `
-      <div class="flex flex-col items-center">
-        <div class="relative flex items-center justify-center">
-          <img
-            src="/static/images/indian_train.png"
-            alt="Train ${this._escapeHtml(tr.trainNumber)}"
-            style="transform: ${trainImgTransform}; filter: ${selectedOutline}; transition: transform 0.35s ease-out;"
-            class="w-12 h-10 object-contain"
-          />
-          <span
-            class="ml-0.5 w-4 h-4 rounded-full bg-red-600/95 text-white text-[9px] font-black flex items-center justify-center shadow-md border border-white/80"
-            style="transform: rotate(${arrowDir}deg);"
-            title="Heading ${arrowDir}° (${this._escapeHtml(tr.directionLabel || '')})"
-          >▲</span>
-        </div>
-        <span class="mt-0.5 px-1.5 py-0.5 rounded bg-slate-900/90 text-white font-mono font-bold text-[9px] shadow whitespace-nowrap border border-slate-600/70">
-          🚆 ${this._escapeHtml(tr.trainNumber)} • ${Math.round(tr.speedKmh)} km/h • ${this._escapeHtml(tr.directionLabel || '')}
-        </span>
+      <div class="relative w-12 h-9 flex items-center justify-center">
+        <img
+          data-train-img
+          src="/static/images/old_train.svg"
+          alt="Train ${this._escapeHtml(tr.trainNumber)}"
+          style="transform: ${trainImgTransform}; filter: ${selectedOutline}; transition: transform 0.45s cubic-bezier(0.22, 1, 0.36, 1);"
+          class="w-12 h-9 object-contain pointer-events-none"
+        />
+        <span
+          data-train-arrow
+          class="w-3.5 h-3.5 rounded-full bg-red-600/95 text-white text-[8px] font-black flex items-center justify-center shadow border border-white/90 absolute -right-1 -top-1 pointer-events-none"
+          style="transform: rotate(${arrowDir}deg); transition: transform 0.45s cubic-bezier(0.22, 1, 0.36, 1);"
+          title="Heading ${arrowDir}° (${this._escapeHtml(tr.directionLabel || '')})"
+        >▲</span>
+        <span
+          data-train-label
+          class="absolute top-full left-1/2 -translate-x-1/2 mt-0.5 px-1.5 py-0.5 rounded bg-slate-900/90 text-white font-mono font-bold text-[8.5px] shadow whitespace-nowrap border border-slate-600/70 pointer-events-none"
+        >${this._escapeHtml(tr.trainNumber)} • ${Math.round(tr.speedKmh)} km/h • ${this._escapeHtml(tr.directionLabel || '')}</span>
       </div>
     `;
   }
@@ -1996,7 +2044,7 @@ export class AdminRailwayMapController {
     const pos = tr.trackLocation || tr.filteredLocation;
     this._openTargetPreviewPopup({
       title: `#${tr.trainNumber} • ${tr.trainName}`,
-      image: '/static/images/indian_train.png',
+      image: '/static/images/old_train.svg',
       badgeText: `${Math.round(tr.speedKmh)} KM/H LIVE`,
       badgeBg: '#dc2626',
       badgeFg: '#ffffff',
@@ -2139,9 +2187,12 @@ export class AdminRailwayMapController {
         this.googleEngine.stepAnimation(nowMs);
       } else {
         for (const entry of this.trainMarkers.values()) {
-          const t = Math.min(1.0, Math.max(0.0, (nowMs - entry.startTimeMs) / Math.max(1, entry.durationMs)));
-          const lng = entry.startLngLat[0] + (entry.targetLngLat[0] - entry.startLngLat[0]) * t;
-          const lat = entry.startLngLat[1] + (entry.targetLngLat[1] - entry.startLngLat[1]) * t;
+          const rawT = Math.min(1.0, Math.max(0.0, (nowMs - entry.startTimeMs) / Math.max(1, entry.durationMs)));
+          // Smooth sine easing avoids sudden acceleration/deceleration jerks between GPS polls
+          const t = 0.5 - 0.5 * Math.cos(Math.PI * rawT);
+          const rawLng = entry.startLngLat[0] + (entry.targetLngLat[0] - entry.startLngLat[0]) * t;
+          const rawLat = entry.startLngLat[1] + (entry.targetLngLat[1] - entry.startLngLat[1]) * t;
+          const [lng, lat] = this._snapLngLatToTrainRoute(rawLng, rawLat, entry.train?.routeCoordinates);
           if (Math.abs(lng - entry.currentLngLat[0]) > 1e-8 || Math.abs(lat - entry.currentLngLat[1]) > 1e-8) {
             entry.currentLngLat[0] = lng;
             entry.currentLngLat[1] = lat;

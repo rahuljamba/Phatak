@@ -577,8 +577,8 @@
                   </select>
                 </div>
                 <div class="grid grid-cols-2 gap-1.5 pt-1 border-t border-slate-100">
-                  <button onclick="window.adminMapCtrl?.centerOnSelectedTrain()" class="px-2.5 py-1.5 rounded-md bg-blue-50 hover:bg-blue-100 text-blue-700 text-[11px] font-bold text-center">
-                    🚆 Follow Train
+                  <button onclick="window.adminMapCtrl?.resetFollowTrainView()" class="px-2.5 py-1.5 rounded-md bg-blue-50 hover:bg-blue-100 text-blue-700 text-[11px] font-bold text-center">
+                    🎯 Follow Train (81°)
                   </button>
                   <button onclick="window.adminMapCtrl?.zoomFullPunjab()" class="px-2.5 py-1.5 rounded-md bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold text-center">
                     🗺️ Full Punjab
@@ -755,13 +755,19 @@
             >−</button>
           </div>
 
-          <!-- Compact White Utility Pills (3D / Full Punjab) -->
+          <!-- Compact White Utility Pills (Follow Train 81°, 3D, Full Punjab) -->
           <div class="flex items-center gap-1.5">
+            <button
+              id="mapFollowTrainBtn"
+              onclick="window.adminMapCtrl?.resetFollowTrainView()"
+              class="px-2.5 h-8 rounded-lg bg-white hover:bg-slate-50 border border-slate-200/90 text-slate-800 text-[11px] font-extrabold shadow-sm flex items-center gap-1 transition-colors"
+              title="Reset / Follow Train (200m / 100ft / 81° 3D View)"
+            >🎯 Reset / Follow Train</button>
             <button
               id="map3DToggleBtn"
               onclick="window.adminMapCtrl?.toggle3DMode()"
               class="px-2.5 h-8 rounded-lg bg-white hover:bg-slate-50 border border-slate-200/90 text-slate-800 text-[11px] font-extrabold shadow-sm"
-              title="Toggle 3D Tilt / Overhead"
+              title="Toggle 81° 3D Observer / 2D Overhead"
             >2D</button>
             <button
               onclick="window.adminMapCtrl?.zoomFullPunjab()"
@@ -1281,7 +1287,7 @@
 
   <!-- ES Module Bootstrap for Reusable Kalman + Track Snapping Map Controller -->
   <script type="module">
-    import { AdminRailwayMapController } from '/static/js/adminMapController.js?v=20261216_06';
+    import { AdminRailwayMapController } from '/static/js/adminMapController.js?v=20261217_01';
 
     window.initAdminRailwayMap = async function initAdminRailwayMap() {
       if (!window.adminMapCtrl) {

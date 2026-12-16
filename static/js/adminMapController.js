@@ -63,6 +63,18 @@ function loadTransparentPngIcon(map, id, imageUrl, size = 84) {
   });
 }
 
+const OBSERVER_HORIZONTAL_M = 200.0;
+const OBSERVER_ALTITUDE_M = 30.48; // ~100 ft above ground
+const OBSERVER_SLANT_M = Math.hypot(OBSERVER_HORIZONTAL_M, OBSERVER_ALTITUDE_M); // ~202.31m
+const OBSERVER_PITCH_DEG = 81.0; // ~9° downward angle below horizon
+const IST_11AM_SUN_AZIMUTH = 135.0; // East-Southeast -> shadows toward West-Northwest
+const IST_11AM_SUN_ALTITUDE = 45.0; // 45° above horizon (Mapbox polar angle from zenith)
+const IST_11AM_SUN_COLOR = '#FFF4E0';
+
+function shortestAngleDeltaDeg(fromDeg, toDeg) {
+  return ((((toDeg - fromDeg) % 360) + 540) % 360) - 180;
+}
+
 export class AdminRailwayMapController {
   constructor(options = {}) {
     this.getToken = options.getToken || (() => localStorage.getItem('phatak_admin_token'));
@@ -84,6 +96,9 @@ export class AdminRailwayMapController {
     this.mapboxAlertMessage = null;
 
     this.is3D = false;
+    this.followTrainCamera = false;
+    this._isFlyingToObserver = false;
+    this.cameraFollowBearing = 0;
     this.mapStyle = 'mapbox-light'; // 'mapbox-light' | 'positron' | 'mapbox-3d' | 'mapbox-streets' | 'mapbox-nav' | 'mapbox-satellite' | 'voyager' | 'main' | 'night' | 'google'
     this.selectedCity = 'Dhariwal';
     this.pollIntervalSec = 2;
@@ -427,16 +442,16 @@ export class AdminRailwayMapController {
       ? [this.topology.center.longitude, this.topology.center.latitude]
       : [75.32408, 31.95157];
 
-    // Cinematic 3D perspective camera (tilt 52° with rotate & pitch controls unlocked)
+    // Cinematic 3D perspective camera (supports up to 85° pitch for 81° observer rail view)
     this.map = new gl.Map({
       container: 'tomtomRailwayMap',
       style: this._buildMapStyle(this.mapStyle),
       center: initCenter,
       zoom: 13.4,
-      pitch: this.is3D ? 52 : 0,
+      pitch: this.is3D ? OBSERVER_PITCH_DEG : 0,
       bearing: this.is3D ? -16 : 0,
       minPitch: 0,
-      maxPitch: 75,
+      maxPitch: 85,
       pitchWithRotate: true,
       dragRotate: true,
       touchPitch: true,
@@ -470,6 +485,17 @@ export class AdminRailwayMapController {
     this.map.on('move', () => this._scheduleProgressiveTrackLoad(220, true));
     this.map.on('moveend', () => this._scheduleProgressiveTrackLoad(120, false));
     this.map.on('zoomend', () => this._scheduleProgressiveTrackLoad(120, false));
+
+    // Pause camera auto-follow gracefully when user manually pans/zooms/orbits
+    const pauseFollowOnGesture = (ev) => {
+      if (ev?.originalEvent && this.followTrainCamera) {
+        this._setFollowTrainActive(false);
+      }
+    };
+    this.map.on('dragstart', pauseFollowOnGesture);
+    this.map.on('wheel', pauseFollowOnGesture);
+    this.map.on('rotatestart', pauseFollowOnGesture);
+    this.map.on('pitchstart', pauseFollowOnGesture);
 
     this.map.on('error', (e) => {
       const msg = String(e?.error?.message || '');
@@ -516,14 +542,58 @@ export class AdminRailwayMapController {
 
   _enableMapbox3DScene() {
     if (!this.map || !this.isUsingMapboxGl) return;
-    if (this.mapStyle !== 'mapbox-light') {
+
+    // 1. Warm 11:00 AM IST atmospheric sky & horizon fog
+    try {
+      this.map.setFog({
+        range: [0.8, 12],
+        color: IST_11AM_SUN_COLOR,
+        'horizon-blend': 0.11,
+        'high-color': '#93C5FD',
+        'space-color': '#60A5FA',
+        'star-intensity': 0.0,
+      });
+    } catch (_) {}
+
+    // 2. 11:00 AM IST directional sunlight (azimuth 135° ESE, altitude 45° -> WNW shadows)
+    try {
+      if (typeof this.map.setLights === 'function') {
+        this.map.setLights([
+          {
+            id: 'ist-11am-ambient',
+            type: 'ambient',
+            properties: {
+              color: IST_11AM_SUN_COLOR,
+              intensity: 0.42,
+            },
+          },
+          {
+            id: 'ist-11am-sun',
+            type: 'directional',
+            properties: {
+              color: IST_11AM_SUN_COLOR,
+              intensity: 0.92,
+              direction: [IST_11AM_SUN_AZIMUTH, IST_11AM_SUN_ALTITUDE],
+              'cast-shadows': true,
+              'shadow-intensity': 0.65,
+            },
+          },
+        ]);
+      } else if (typeof this.map.setLight === 'function') {
+        this.map.setLight({
+          anchor: 'map',
+          color: IST_11AM_SUN_COLOR,
+          intensity: 0.78,
+          position: [1.5, IST_11AM_SUN_AZIMUTH, IST_11AM_SUN_ALTITUDE],
+        });
+      }
+    } catch (_) {
       try {
-        this.map.setFog({
-          range: [0.8, 8],
-          color: '#dbeafe',
-          'horizon-blend': 0.14,
-          'high-color': '#3b82f6',
-          'space-color': '#0f172a',
+        this.map.setLight({
+          anchor: 'map',
+          color: IST_11AM_SUN_COLOR,
+          intensity: 0.78,
+          position: [1.5, IST_11AM_SUN_AZIMUTH, IST_11AM_SUN_ALTITUDE],
         });
       } catch (_) {}
     }
@@ -536,7 +606,23 @@ export class AdminRailwayMapController {
       return;
     }
 
-    // Add 3D Extruded Buildings on classic Mapbox Light / Streets / Nav / Satellite styles
+    // 3. Atmospheric sky layer visible at low ~9° horizon look angle (81° pitch)
+    if (!this.map.getLayer('ist-atmosphere-sky')) {
+      try {
+        this.map.addLayer({
+          id: 'ist-atmosphere-sky',
+          type: 'sky',
+          paint: {
+            'sky-type': 'atmosphere',
+            'sky-atmosphere-sun': [IST_11AM_SUN_AZIMUTH, IST_11AM_SUN_ALTITUDE],
+            'sky-atmosphere-sun-intensity': 12,
+            'sky-atmosphere-halo-color': IST_11AM_SUN_COLOR,
+          },
+        });
+      } catch (_) {}
+    }
+
+    // 4. Add 3D Extruded Buildings on classic Mapbox styles (with realistic height depth & directional shading)
     if (this.map.getSource('composite') && !this.map.getLayer('mapbox-3d-buildings')) {
       try {
         this.map.addLayer({
@@ -545,18 +631,19 @@ export class AdminRailwayMapController {
           'source-layer': 'building',
           filter: ['==', 'extrude', 'true'],
           type: 'fill-extrusion',
-          minzoom: 13.5,
+          minzoom: 12,
           paint: {
-            'fill-extrusion-color': this.mapStyle === 'mapbox-light' ? '#e5e7eb' : this.mapStyle === 'mapbox-satellite' ? '#e2e8f0' : '#cbd5e1',
-            'fill-extrusion-height': ['interpolate', ['linear'], ['zoom'], 13.5, 0, 15, ['get', 'height']],
-            'fill-extrusion-base': ['interpolate', ['linear'], ['zoom'], 13.5, 0, 15, ['get', 'min_height']],
-            'fill-extrusion-opacity': this.mapStyle === 'mapbox-light' ? 0.55 : 0.72,
+            'fill-extrusion-color': this.mapStyle === 'mapbox-light' ? '#e2e8f0' : this.mapStyle === 'mapbox-satellite' ? '#e2e8f0' : '#cbd5e1',
+            'fill-extrusion-height': ['interpolate', ['linear'], ['zoom'], 12, 0, 14, ['get', 'height']],
+            'fill-extrusion-base': ['interpolate', ['linear'], ['zoom'], 12, 0, 14, ['get', 'min_height']],
+            'fill-extrusion-opacity': this.mapStyle === 'mapbox-light' ? 0.78 : 0.84,
           },
         });
       } catch (_) {}
     }
 
-    if (this.mapStyle === 'mapbox-satellite' && !this.map.getSource('mapbox-dem')) {
+    // 5. Realistic 3D Terrain DEM Elevation across Mapbox styles
+    if (!this.map.getSource('mapbox-dem')) {
       try {
         this.map.addSource('mapbox-dem', {
           type: 'raster-dem',
@@ -564,7 +651,7 @@ export class AdminRailwayMapController {
           tileSize: 512,
           maxzoom: 14,
         });
-        this.map.setTerrain({ source: 'mapbox-dem', exaggeration: 1.4 });
+        this.map.setTerrain({ source: 'mapbox-dem', exaggeration: 1.25 });
       } catch (_) {}
     }
   }
@@ -1350,6 +1437,7 @@ export class AdminRailwayMapController {
   fitPhataksInView() {
     if (!this.topology) return;
     this.showFullPunjab = false;
+    this._setFollowTrainActive(false);
     if (this.map) this._renderActiveScopeLayers();
 
     const center = this.topology.center;
@@ -2139,15 +2227,10 @@ export class AdminRailwayMapController {
     const flyBtn = document.getElementById('detailPanelFlyBtn');
     if (flyBtn && detail.lngLat) {
       flyBtn.addEventListener('click', () => {
-        if (this.activeEngine === 'google' && this.googleEngine) {
-          this.googleEngine.flyTo(detail.lngLat[1], detail.lngLat[0], 15.2);
-        } else if (this.map) {
-          this.map.flyTo({
-            center: detail.lngLat,
-            zoom: 15.2,
-            pitch: this.is3D ? 48 : 0,
-            duration: 750,
-          });
+        if (detail.ctaText === 'FOLLOW TRAIN ON MAP') {
+          this.resetFollowTrainView();
+        } else {
+          this._flyObserverToTarget(detail.lngLat[1], detail.lngLat[0], -20, false);
         }
       });
     }
@@ -2197,6 +2280,25 @@ export class AdminRailwayMapController {
             entry.currentLngLat[0] = lng;
             entry.currentLngLat[1] = lat;
             entry.marker.setLngLat(entry.currentLngLat);
+          }
+
+          // Smoothly track selected moving train at 202.3m / 81° pitch along track heading
+          if (
+            this.followTrainCamera &&
+            !this._isFlyingToObserver &&
+            this.map &&
+            this.activeEngine !== 'google' &&
+            entry.train?.trainNumber === this.selectedTrainNumber
+          ) {
+            const targetHeading = Number.isFinite(entry.train?.bearingDeg)
+              ? entry.train.bearingDeg
+              : this.cameraFollowBearing;
+            const dBearing = shortestAngleDeltaDeg(this.cameraFollowBearing, targetHeading);
+            this.cameraFollowBearing = (this.cameraFollowBearing + dBearing * 0.08 + 360) % 360;
+            this.map.jumpTo({
+              center: entry.currentLngLat,
+              bearing: this.cameraFollowBearing,
+            });
           }
         }
       }
@@ -2261,6 +2363,39 @@ export class AdminRailwayMapController {
         .join('');
   }
 
+  _zoomForObserverDistance(latDeg, slantMeters = OBSERVER_SLANT_M) {
+    const h = this.map?.getCanvas?.()?.clientHeight || 720;
+    const fovDeg = this.map?.transform?.fov || 36.8698976;
+    const fovRad = (fovDeg * Math.PI) / 180;
+    const cameraToCenterPx = (0.5 / Math.tan(fovRad / 2)) * h;
+    const metersPerPx = slantMeters / Math.max(100, cameraToCenterPx);
+    const cosLat = Math.max(0.15, Math.cos((latDeg * Math.PI) / 180));
+    const zoom = Math.log2((40075016.686 * cosLat) / (512 * metersPerPx));
+    return Math.max(14.0, Math.min(20.5, Number(zoom.toFixed(2))));
+  }
+
+  _set3DButtonState(active) {
+    this.is3D = Boolean(active);
+    const btn = document.getElementById('map3DToggleBtn');
+    if (btn) {
+      btn.textContent = this.is3D ? '3D' : '2D';
+      btn.className = this.is3D
+        ? 'px-2.5 h-8 rounded-lg bg-blue-600 hover:bg-blue-500 border border-blue-500 text-white text-[11px] font-extrabold shadow-sm'
+        : 'px-2.5 h-8 rounded-lg bg-white hover:bg-slate-50 border border-slate-200/90 text-slate-800 text-[11px] font-extrabold shadow-sm';
+    }
+  }
+
+  _setFollowTrainActive(active) {
+    this.followTrainCamera = Boolean(active);
+    const btn = document.getElementById('mapFollowTrainBtn');
+    if (btn) {
+      btn.innerHTML = this.followTrainCamera ? '🎯 Following (81°)' : '🎯 Reset / Follow Train';
+      btn.className = this.followTrainCamera
+        ? 'px-2.5 h-8 rounded-lg bg-emerald-600 hover:bg-emerald-500 border border-emerald-500 text-white text-[11px] font-extrabold shadow-sm flex items-center gap-1 transition-colors'
+        : 'px-2.5 h-8 rounded-lg bg-white hover:bg-slate-50 border border-slate-200/90 text-slate-800 text-[11px] font-extrabold shadow-sm flex items-center gap-1 transition-colors';
+    }
+  }
+
   selectTrain(trainNumber, centerMap = true) {
     this.selectedTrainNumber = String(trainNumber);
     this._syncTrainMarkers(this.latestTrains);
@@ -2271,38 +2406,76 @@ export class AdminRailwayMapController {
   }
 
   toggle3DMode() {
-    this.is3D = !this.is3D;
-    const btn = document.getElementById('map3DToggleBtn');
-    if (btn) {
-      btn.textContent = this.is3D ? '3D' : '2D';
-      btn.className = this.is3D
-        ? 'px-2.5 h-8 rounded-lg bg-blue-600 hover:bg-blue-500 border border-blue-500 text-white text-[11px] font-extrabold shadow-sm'
-        : 'px-2.5 h-8 rounded-lg bg-white hover:bg-slate-50 border border-slate-200/90 text-slate-800 text-[11px] font-extrabold shadow-sm';
+    this._set3DButtonState(!this.is3D);
+    if (!this.is3D) {
+      this._setFollowTrainActive(false);
     }
     if (this.map && this.activeEngine !== 'google') {
+      const center = this.map.getCenter();
       this.map.easeTo({
-        pitch: this.is3D ? 52 : 0,
-        bearing: this.is3D ? -16 : 0,
-        duration: 600,
+        pitch: this.is3D ? OBSERVER_PITCH_DEG : 0,
+        bearing: this.is3D ? (this.cameraFollowBearing || -16) : 0,
+        zoom: this.is3D ? Math.max(this.map.getZoom(), this._zoomForObserverDistance(center.lat, OBSERVER_SLANT_M)) : this.map.getZoom(),
+        duration: 650,
       });
     }
   }
 
-  centerOnSelectedTrain() {
-    const tr = this.latestTrains.find((t) => t.trainNumber === this.selectedTrainNumber);
-    const pos = tr?.trackLocation || tr?.filteredLocation;
-    if (!pos) return;
-    if (this.activeEngine === 'google' && this.googleEngine) {
-      this.googleEngine.flyTo(pos.latitude, pos.longitude, 14.4);
-    } else if (this.map) {
-      this.map.flyTo({
-        center: [pos.longitude, pos.latitude],
-        zoom: 14.5,
-        pitch: this.is3D ? 56 : 0,
-        bearing: this.is3D ? -18 : 0,
-        speed: 1.4,
-      });
+  resetFollowTrainView() {
+    const tr =
+      this.latestTrains.find((t) => t.trainNumber === this.selectedTrainNumber) ||
+      this.latestTrains[0];
+    if (tr) {
+      this.selectedTrainNumber = tr.trainNumber;
+      const entry = this.trainMarkers.get(tr.trainNumber);
+      const pos = entry
+        ? { longitude: entry.currentLngLat[0], latitude: entry.currentLngLat[1] }
+        : tr.trackLocation || tr.filteredLocation;
+      if (pos) {
+        this._flyObserverToTarget(
+          pos.latitude,
+          pos.longitude,
+          Number.isFinite(tr.bearingDeg) ? tr.bearingDeg : 0,
+          true
+        );
+        return;
+      }
     }
+    // Fallback to primary city station observer view if train telemetry not received yet
+    const st = (this.topology?.stations || [])[0];
+    if (st) {
+      this._flyObserverToTarget(st.latitude, st.longitude, -20, false);
+    }
+  }
+
+  _flyObserverToTarget(lat, lng, headingDeg = 0, trackFollow = false) {
+    this._set3DButtonState(true);
+    this._setFollowTrainActive(trackFollow);
+    this.cameraFollowBearing = headingDeg;
+
+    if (this.activeEngine === 'google' && this.googleEngine) {
+      this.googleEngine.flyTo(lat, lng, 17.5);
+      return;
+    }
+    if (!this.map) return;
+
+    const targetZoom = this._zoomForObserverDistance(lat, OBSERVER_SLANT_M);
+    this._isFlyingToObserver = true;
+    this.map.flyTo({
+      center: [lng, lat],
+      zoom: targetZoom,
+      pitch: OBSERVER_PITCH_DEG,
+      bearing: headingDeg,
+      speed: 1.35,
+      essential: true,
+    });
+    this.map.once('moveend', () => {
+      this._isFlyingToObserver = false;
+    });
+  }
+
+  centerOnSelectedTrain() {
+    this.resetFollowTrainView();
   }
 
   centerOnCity() {
@@ -2311,6 +2484,7 @@ export class AdminRailwayMapController {
 
   async zoomFullPunjab() {
     this.showFullPunjab = true;
+    this._setFollowTrainActive(false);
     await this._loadFullPunjabNetwork();
     if (this.punjabNetwork?.tracks) {
       this._mergeProgressiveTracks(this.punjabNetwork.tracks, 2, false);
@@ -2414,16 +2588,7 @@ export class AdminRailwayMapController {
       if (!code) return;
       const st = (this.topology?.stations || []).find((s) => s.code === code);
       if (st) {
-        if (this.activeEngine === 'google' && this.googleEngine) {
-          this.googleEngine.flyTo(st.latitude, st.longitude, 14.5);
-        } else if (this.map) {
-          this.map.flyTo({
-            center: [st.longitude, st.latitude],
-            zoom: 14.5,
-            pitch: this.is3D ? 52 : 0,
-            bearing: this.is3D ? -16 : 0,
-          });
-        }
+        this._flyObserverToTarget(st.latitude, st.longitude, -20, false);
       }
     });
 

@@ -115,7 +115,8 @@ def test_live_trains_crowd_and_fallbacks():
     assert any(c["color"] == "red" for c in data["crowd"])
     assert "crossings_live" in data
     assert len(data["crossings_live"]) == 5
-    assert all(cl["status_key"] in ("OPEN", "CLOSED", "CLOSING_SOON", "UNAVAILABLE") for cl in data["crossings_live"])
+    assert all(cl["status_key"] in ("OPEN", "CLOSED", "CLOSING_SOON") for cl in data["crossings_live"])
+    assert all(cl["status_key"] != "UNAVAILABLE" for cl in data["crossings_live"])
     assert all("dot_count" in cl and "traffic_level" in cl for cl in data["crossings_live"])
     sample_train = data["trains"][0]
     assert "raw_latitude" in sample_train
@@ -222,6 +223,28 @@ def test_progressive_tracks_and_lod():
     print(f"✓ test_progressive_tracks_and_lod passed ({city_data['count']} city -> {mid_data['count']} mid -> {low_d['count']} Punjab, lowPts={low_pts}/{hi_pts}, {elapsed_ms:.1f}ms)")
 
 
+def test_crossing_no_fake_unavailable_and_hysteresis():
+    import railway_map
+    railway_map._crossing_state_cache.clear()
+    crossing = [{"id": "TEST-LC-1", "short_name": "Test Phatak", "latitude": 31.9515, "longitude": 75.3240}]
+
+    # 1. Train at 0.85 km -> enters CLOSED
+    t_close = [{"train_number": "14634", "train_name": "Test Exp", "raw_latitude": 31.9515 - (0.85 / 111.139), "raw_longitude": 75.3240, "raw_speed_kmh": 60.0, "heading_deg": 0.0}]
+    res1 = railway_map.evaluate_city_crossings_telemetry(crossing, t_close)
+    assert res1[0]["status_key"] == "CLOSED", res1
+
+    # 2. Sudden GPS bounce out to 1.05 km (< 1.25 km hysteresis threshold) -> must stay CLOSED (no Red<->Orange flicker)
+    t_bounce = [{"train_number": "14634", "train_name": "Test Exp", "raw_latitude": 31.9515 - (1.05 / 111.139), "raw_longitude": 75.3240, "raw_speed_kmh": 60.0, "heading_deg": 0.0}]
+    res2 = railway_map.evaluate_city_crossings_telemetry(crossing, t_bounce)
+    assert res2[0]["status_key"] == "CLOSED", res2
+
+    # 3. No live trains -> strict last-resort UNAVAILABLE fallback
+    res_na = railway_map.evaluate_city_crossings_telemetry(crossing, [])
+    assert res_na[0]["status_key"] == "UNAVAILABLE", res_na
+    railway_map._crossing_state_cache.clear()
+    print("✓ test_crossing_no_fake_unavailable_and_hysteresis passed")
+
+
 if __name__ == "__main__":
     print("Running Live Railway Map Test Suite...")
     test_admin_map_routes_and_auth()
@@ -230,4 +253,5 @@ if __name__ == "__main__":
     test_admin_map_websocket()
     test_mobile_ntes_corridor_endpoints()
     test_progressive_tracks_and_lod()
+    test_crossing_no_fake_unavailable_and_hysteresis()
     print("\nALL LIVE RAILWAY MAP TESTS PASSED SUCCESSFULLY!")

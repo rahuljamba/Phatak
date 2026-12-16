@@ -658,31 +658,11 @@ async def fetch_city_crowd_levels(
         except Exception as e:
             logger.warning(f"External CROWD_API_URL error, falling back to simulator: {e}")
 
-    # Deterministic time-evolving crowd profile per station so admin sees Low, Medium, High, and Unavailable states clearly
+    # Deterministic time-evolving crowd profile per station (only marked unavailable on actual feed failure)
     t_bucket = int(time.time() / 30)
     crowd_items: List[Dict[str, Any]] = []
 
     for idx, st in enumerate(stations[:25]):
-        # Keep the outermost secondary halt station occasionally unavailable (Gray) so all 4 states show meaningfully
-        if idx > 3 and idx % 7 == 6:
-            crowd_items.append({
-                "station_code": st["code"],
-                "station_name": st["name"],
-                "latitude": st["latitude"],
-                "longitude": st["longitude"],
-                "level": "unavailable",
-                "color": "gray",
-                "color_hex": "#94A3B8",
-                "label": "Unavailable",
-                "score_percent": None,
-                "crowd_count_estimate": None,
-                "platform_density": "Telemetry offline",
-                "nearby_road_congestion": "Unavailable",
-                "updated_at": now_iso,
-                "source": "Crowd Telemetry Mock",
-            })
-            continue
-
         # Major hub stays active with rush/traffic so red traffic annotation pins remain testable alongside low/medium halts
         if idx == 0:
             score = int(max(72, min(94, round(82 + 9 * math.sin(t_bucket * 0.6)))))
@@ -959,24 +939,39 @@ async def fetch_city_live_trains(
     return trains, "simulated"
 
 
+_crossing_state_cache: Dict[str, Dict[str, Any]] = {}
+
+
 def evaluate_city_crossings_telemetry(
     crossings: List[Dict[str, Any]],
     trains: List[Dict[str, Any]],
     simulate_unavailable: bool = False,
 ) -> List[Dict[str, Any]]:
     """
-    Computes live gate status (OPEN / CLOSING_SOON / CLOSED / UNAVAILABLE),
+    Computes smooth, hysteresis-stabilized gate status (OPEN / CLOSING_SOON / CLOSED / UNAVAILABLE),
     road traffic intensity, and estimated waiting people count for every Phatak in the city.
+
+    UNAVAILABLE is reserved strictly as a last-resort fallback when live train telemetry
+    is missing/offline or unavailability is explicitly simulated.
     """
+    now_ts = time.time()
     now_iso = datetime.now(timezone.utc).isoformat()
-    t_bucket = int(time.time() / 20)
+    t_bucket = int(now_ts / 20)
     results: List[Dict[str, Any]] = []
 
+    valid_trains = [
+        tr for tr in (trains or [])
+        if tr.get("raw_latitude") is not None and tr.get("raw_longitude") is not None
+    ]
+    no_live_trains = simulate_unavailable or len(valid_trains) == 0
+
     for idx, cr in enumerate(crossings):
+        cr_id = str(cr["id"])
         c_lat = cr["latitude"]
         c_lon = cr["longitude"]
 
-        if simulate_unavailable:
+        if no_live_trains:
+            _crossing_state_cache.pop(cr_id, None)
             results.append({
                 "crossing_id": cr["id"],
                 "short_name": cr.get("short_name") or cr.get("official_lc_no") or "Phatak",
@@ -998,41 +993,66 @@ def evaluate_city_crossings_telemetry(
         nearest_dist_km = 999.0
         nearest_train_label = None
         nearest_eta_min = None
+        nearest_is_approaching = False
 
-        for tr in trains:
-            t_lat = tr.get("raw_latitude")
-            t_lon = tr.get("raw_longitude")
-            if t_lat is None or t_lon is None:
-                continue
+        for tr in valid_trains:
+            t_lat = float(tr["raw_latitude"])
+            t_lon = float(tr["raw_longitude"])
             d_km = haversine_km(c_lat, c_lon, t_lat, t_lon)
             if d_km < nearest_dist_km:
                 nearest_dist_km = d_km
                 spd = max(30.0, float(tr.get("raw_speed_kmh") or 60.0))
+                hdg_rad = math.radians(float(tr.get("heading_deg") or 0.0))
+                step_km = (spd / 3600.0) * 8.0
+                fut_lat = t_lat + (step_km / 111.139) * math.cos(hdg_rad)
+                fut_lon = t_lon + (step_km / (111.139 * max(0.2, math.cos(math.radians(t_lat))))) * math.sin(hdg_rad)
+                fut_dist_km = haversine_km(c_lat, c_lon, fut_lat, fut_lon)
+                nearest_is_approaching = fut_dist_km <= d_km + 0.02
                 nearest_eta_min = max(1, int(round((d_km / spd) * 60.0)))
                 nearest_train_label = f"#{tr.get('train_number')} {tr.get('train_name', '')}".strip()
 
-        # Keep an occasional outermost crossing sensor marked UNAVAILABLE when >= 4 crossings exist so all 4 states are visible
-        if len(crossings) >= 4 and idx == len(crossings) - 1 and (t_bucket % 5 == 0):
-            status_key, status_label, color_hex = "UNAVAILABLE", "Unavailable", "#94A3B8"
-            traffic_level, traffic_label, people_count, dot_count = "unavailable", "Unavailable", None, 0
-        elif nearest_dist_km <= 0.95:
+        # Exponential smoothing + hysteresis prevents Red <-> Orange flickering near boundaries
+        prev = _crossing_state_cache.get(cr_id)
+        if prev is not None and (now_ts - prev["ts"]) < 30.0:
+            smooth_dist_km = 0.55 * nearest_dist_km + 0.45 * prev["dist_km"]
+            prev_status = prev["status_key"]
+            since_change = now_ts - prev["changed_at"]
+        else:
+            smooth_dist_km = nearest_dist_km
+            prev_status = None
+            since_change = 999.0
+
+        # Asymmetric thresholds + minimum hold prevent puzzle oscillation between RED and ORANGE
+        if smooth_dist_km <= 0.95 or (prev_status == "CLOSED" and (smooth_dist_km <= 1.25 or since_change < 8.0)):
             status_key, status_label, color_hex = "CLOSED", "Closed", "#EF4444"
-            wave = int(14 * abs(math.sin((t_bucket + idx) * 0.7)))
+            wave = int(12 * abs(math.sin((t_bucket + idx) * 0.7)))
             people_count = 42 + wave
             traffic_level, traffic_label, dot_count = "high", "Heavy Traffic", 6
-        elif nearest_dist_km <= 2.6:
+        elif (
+            (nearest_is_approaching and smooth_dist_km <= 2.75)
+            or (prev_status == "CLOSING_SOON" and nearest_is_approaching and smooth_dist_km <= 3.15)
+            or (prev_status == "CLOSING_SOON" and since_change < 6.0 and smooth_dist_km <= 3.15)
+        ):
             status_key, status_label, color_hex = "CLOSING_SOON", "Close in Soon", "#F59E0B"
-            wave = int(10 * abs(math.sin((t_bucket + idx) * 0.6)))
+            wave = int(8 * abs(math.sin((t_bucket + idx) * 0.6)))
             people_count = 20 + wave
             traffic_level, traffic_label, dot_count = "medium", "Moderate Traffic", 4
         else:
             status_key, status_label, color_hex = "OPEN", "Open", "#10B981"
-            wave = int(9 * abs(math.sin((t_bucket + idx * 1.3) * 0.5)))
+            wave = int(8 * abs(math.sin((t_bucket + idx * 1.3) * 0.5)))
             people_count = 5 + wave
             if people_count >= 12:
                 traffic_level, traffic_label, dot_count = "medium", "Moderate Traffic", 3
             else:
                 traffic_level, traffic_label, dot_count = "low", "Low Traffic", 2
+
+        changed_at = now_ts if (prev_status != status_key) else (prev["changed_at"] if prev else now_ts)
+        _crossing_state_cache[cr_id] = {
+            "status_key": status_key,
+            "dist_km": smooth_dist_km,
+            "ts": now_ts,
+            "changed_at": changed_at,
+        }
 
         results.append({
             "crossing_id": cr["id"],

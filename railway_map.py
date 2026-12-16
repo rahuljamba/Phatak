@@ -727,6 +727,56 @@ async def fetch_city_crowd_levels(
 # Live Train GPS Generator Along Real OSM Track Geometry
 # ============================================================================
 
+def _stitch_corridor_from_seed(seed: Dict[str, Any], pool: List[Dict[str, Any]], max_km: float = 45.0) -> List[List[float]]:
+    """Stitches connected OSM track fragments at endpoints so train paths extend continuously."""
+    coords = list(seed.get("coords") or [])
+    if len(coords) < 2 or not pool:
+        return coords
+
+    used = {str(seed.get("id", ""))}
+
+    def total_km(pts: List[List[float]]) -> float:
+        return sum(haversine_km(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]) for i in range(len(pts) - 1))
+
+    # Extend both ends greedily along touching track fragments (<= 0.18 km junction gap)
+    for _ in range(18):
+        if total_km(coords) >= max_km:
+            break
+        extended = False
+        head = coords[0]
+        tail = coords[-1]
+        for cand in pool:
+            cid = str(cand.get("id", ""))
+            if not cid or cid in used:
+                continue
+            cpts = cand.get("coords") or []
+            if len(cpts) < 2:
+                continue
+            if haversine_km(tail[0], tail[1], cpts[0][0], cpts[0][1]) <= 0.18:
+                coords.extend(cpts[1:])
+                used.add(cid)
+                extended = True
+                break
+            if haversine_km(tail[0], tail[1], cpts[-1][0], cpts[-1][1]) <= 0.18:
+                coords.extend(list(reversed(cpts))[1:])
+                used.add(cid)
+                extended = True
+                break
+            if haversine_km(head[0], head[1], cpts[-1][0], cpts[-1][1]) <= 0.18:
+                coords = list(cpts[:-1]) + coords
+                used.add(cid)
+                extended = True
+                break
+            if haversine_km(head[0], head[1], cpts[0][0], cpts[0][1]) <= 0.18:
+                coords = list(reversed(cpts))[:-1] + coords
+                used.add(cid)
+                extended = True
+                break
+        if not extended:
+            break
+    return coords
+
+
 def _select_active_corridors(tracks: List[Dict[str, Any]], stations: List[Dict[str, Any]], count: int = 3) -> List[Dict[str, Any]]:
     """Selects continuous OSM railway tracks near the selected city for active live trains."""
     if not tracks:
@@ -752,8 +802,9 @@ def _select_active_corridors(tracks: List[Dict[str, Any]], stations: List[Dict[s
         selected = ranked[:count]
 
     corridors = []
+    stitch_pool = topology_store.tracks if topology_store.loaded and topology_store.tracks else tracks
     for idx, t in enumerate(selected):
-        coords = t["coords"]
+        coords = _stitch_corridor_from_seed(t, stitch_pool, max_km=42.0)
         # Find ordered stations nearest to this track corridor
         corridor_stations = []
         for st in stations:

@@ -458,11 +458,13 @@ export class AdminRailwayMapController {
       if (this.topology) {
         this._renderCityExtras(this.topology);
       }
-      this._scheduleProgressiveTrackLoad(250);
+      this._scheduleProgressiveTrackLoad(150);
     });
 
-    this.map.on('moveend', () => this._scheduleProgressiveTrackLoad(250));
-    this.map.on('zoomend', () => this._scheduleProgressiveTrackLoad(250));
+    this.map.on('zoom', () => this._scheduleProgressiveTrackLoad(180, true));
+    this.map.on('move', () => this._scheduleProgressiveTrackLoad(220, true));
+    this.map.on('moveend', () => this._scheduleProgressiveTrackLoad(120, false));
+    this.map.on('zoomend', () => this._scheduleProgressiveTrackLoad(120, false));
 
     this.map.on('error', (e) => {
       const msg = String(e?.error?.message || '');
@@ -747,9 +749,9 @@ export class AdminRailwayMapController {
         minzoom: 0,
         layout: { 'line-cap': 'butt', 'line-join': 'round' },
         paint: {
-          'line-color': isDark ? '#0f172a' : '#242933',
-          'line-width': ['interpolate', ['linear'], ['zoom'], 6, 4.2, 10, 6.2, 14, 9.2],
-          'line-opacity': 0.94,
+          'line-color': isDark ? '#0f172a' : '#0f172a',
+          'line-width': ['interpolate', ['linear'], ['zoom'], 6, 4.8, 10, 6.8, 14, 9.6],
+          'line-opacity': 0.95,
         },
       });
       this.map.addLayer({
@@ -760,9 +762,9 @@ export class AdminRailwayMapController {
         minzoom: 0,
         layout: { 'line-cap': 'round', 'line-join': 'round' },
         paint: {
-          'line-color': isDark ? '#38bdf8' : '#334155',
-          'line-width': ['interpolate', ['linear'], ['zoom'], 6, 2.4, 10, 4.0, 14, 6.4],
-          'line-opacity': 0.96,
+          'line-color': isDark ? '#38bdf8' : '#1e293b',
+          'line-width': ['interpolate', ['linear'], ['zoom'], 6, 3.0, 10, 4.5, 14, 6.8],
+          'line-opacity': 0.98,
         },
       });
       this.map.addLayer({
@@ -770,11 +772,11 @@ export class AdminRailwayMapController {
         type: 'line',
         source: 'railway-tracks',
         ...lineSlotProps,
-        minzoom: 7.5,
+        minzoom: 7.0,
         layout: { 'line-cap': 'butt', 'line-join': 'round' },
         paint: {
           'line-color': '#ffffff',
-          'line-width': ['interpolate', ['linear'], ['zoom'], 7.5, 1.4, 11, 2.4, 14, 3.6],
+          'line-width': ['interpolate', ['linear'], ['zoom'], 7.0, 1.5, 11, 2.5, 14, 3.8],
           'line-dasharray': [1.25, 1.25],
           'line-opacity': 0.95,
         },
@@ -1139,8 +1141,17 @@ export class AdminRailwayMapController {
     return changed;
   }
 
-  _scheduleProgressiveTrackLoad(delayMs = 250) {
+  _scheduleProgressiveTrackLoad(delayMs = 200, throttle = false) {
     if (!this.map || this.activeEngine === 'google') return;
+    if (throttle) {
+      // Do NOT reset timer repeatedly during continuous wheel zoom/pan so tracks stream in smoothly
+      if (this._trackFetchDebounceTimer) return;
+      this._trackFetchDebounceTimer = setTimeout(() => {
+        this._trackFetchDebounceTimer = null;
+        this._fetchProgressiveTracksForViewport();
+      }, delayMs);
+      return;
+    }
     if (this._trackFetchDebounceTimer) {
       clearTimeout(this._trackFetchDebounceTimer);
     }
@@ -1173,10 +1184,10 @@ export class AdminRailwayMapController {
     let minLng = Math.floor(sw.lng / stepLon) * stepLon - stepLon;
     let maxLng = Math.ceil(ne.lng / stepLon) * stepLon + stepLon;
 
-    // Clamp cleanly to Punjab bounding envelope so global zoom-outs load whole state once
+    // Expand cleanly to full Punjab state coverage once zoomed out to regional/state level
     const isStateWide =
-      zoom < 8.4 ||
-      (maxLat - minLat >= 1.9 && maxLng - minLng >= 2.0);
+      zoom <= 8.9 ||
+      (maxLat - minLat >= 1.35 && maxLng - minLng >= 1.45);
     if (isStateWide) {
       minLat = 29.2;
       maxLat = 32.8;

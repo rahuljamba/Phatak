@@ -183,6 +183,45 @@ def test_mobile_ntes_corridor_endpoints():
     print("✓ test_mobile_ntes_corridor_endpoints passed")
 
 
+def test_progressive_tracks_and_lod():
+    import time
+    t0 = time.perf_counter()
+    # 1. City-level zoomed-in bbox (~Dhariwal): should return only a small subset with full precision
+    city_res = client.get("/apis/tracks?min_lat=31.90&min_lng=75.25&max_lat=32.00&max_lng=75.40&zoom=13.0")
+    elapsed_ms = (time.perf_counter() - t0) * 1000
+    assert city_res.status_code == 200, city_res.text
+    city_data = city_res.json()
+    assert city_data["lod"] == "full"
+    assert 1 <= city_data["count"] < 80, city_data["count"]
+    assert city_data["total_tracks"] >= 1000
+    assert elapsed_ms < 250, f"Too slow: {elapsed_ms:.1f}ms"
+
+    # 2. Expanded corridor + mid zoom (< 9): medium LOD and strictly more tracks
+    mid_res = client.get("/apis/tracks?min_lat=31.50&min_lng=74.90&max_lat=32.30&max_lng=75.75&zoom=8.2")
+    assert mid_res.status_code == 200, mid_res.text
+    mid_data = mid_res.json()
+    assert mid_data["lod"] == "medium"
+    assert mid_data["count"] > city_data["count"]
+
+    # 3. State-wide zoom (< 7.5): low LOD covering all Punjab tracks cleanly
+    full_low_res = client.get("/apis/tracks?min_lat=29.2&min_lng=73.6&max_lat=32.8&max_lng=77.2&zoom=6.5")
+    full_hi_res = client.get("/apis/tracks?min_lat=29.2&min_lng=73.6&max_lat=32.8&max_lng=77.2&zoom=12.0")
+    assert full_low_res.status_code == 200 and full_hi_res.status_code == 200
+    low_d = full_low_res.json()
+    hi_d = full_hi_res.json()
+    assert low_d["lod"] == "low" and hi_d["lod"] == "full"
+    assert low_d["count"] == hi_d["count"] == hi_d["total_tracks"]
+    low_pts = sum(len(t["coords"]) for t in low_d["tracks"])
+    hi_pts = sum(len(t["coords"]) for t in hi_d["tracks"])
+    assert low_pts < hi_pts, f"Expected LOD reduction: low={low_pts} vs full={hi_pts}"
+
+    # 4. Radius-based filtering mode
+    rad_res = client.get("/apis/tracks?center_lat=31.9515&center_lng=75.3240&radius_km=25&zoom=11")
+    assert rad_res.status_code == 200, rad_res.text
+    assert rad_res.json()["count"] >= city_data["count"]
+    print(f"✓ test_progressive_tracks_and_lod passed ({city_data['count']} city -> {mid_data['count']} mid -> {low_d['count']} Punjab, lowPts={low_pts}/{hi_pts}, {elapsed_ms:.1f}ms)")
+
+
 if __name__ == "__main__":
     print("Running Live Railway Map Test Suite...")
     test_admin_map_routes_and_auth()
@@ -190,4 +229,5 @@ if __name__ == "__main__":
     test_live_trains_crowd_and_fallbacks()
     test_admin_map_websocket()
     test_mobile_ntes_corridor_endpoints()
+    test_progressive_tracks_and_lod()
     print("\nALL LIVE RAILWAY MAP TESTS PASSED SUCCESSFULLY!")

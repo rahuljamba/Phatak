@@ -23,7 +23,7 @@ STATIC_ADMIN = STATIC_DIR / "admin.html"
 
 # Import authentication, admin, live railway map, and NTES corridor routers
 from auth import router as auth_router, admin_router
-from railway_map import router as railway_map_router, admin_map_websocket_handler
+from railway_map import router as railway_map_router, tracks_router, admin_map_websocket_handler
 from corridor_engine import router as corridor_router, city_websocket_handler
 
 app = FastAPI(
@@ -47,6 +47,7 @@ app.add_middleware(
 app.include_router(auth_router)
 app.include_router(admin_router)
 app.include_router(railway_map_router)
+app.include_router(tracks_router)
 app.include_router(corridor_router)
 
 # Mount static files directory if it exists

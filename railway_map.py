@@ -53,6 +53,7 @@ MAPBOX_TILE_STYLES = {
 }
 
 router = APIRouter(prefix="/apis/admin/map", tags=["Admin Live Railway Map"])
+tracks_router = APIRouter(prefix="/apis", tags=["Progressive Railway Tracks"])
 
 # Runtime caches
 _tile_cache: "OrderedDict[str, Tuple[float, bytes]]" = OrderedDict()
@@ -176,6 +177,42 @@ def short_phatak_name(local_name: Optional[str], official_lc_no: Optional[str], 
     return raw
 
 
+def simplify_coords_rdp(coords: List[List[float]], epsilon: float) -> List[List[float]]:
+    """Ramer-Douglas-Peucker polyline simplification preserving junction endpoints."""
+    if len(coords) <= 2 or epsilon <= 0.0:
+        return coords
+
+    def _rdp_slice(start: int, end: int, keep: List[bool]) -> None:
+        if end - start <= 1:
+            return
+        ax, ay = coords[start]
+        bx, by = coords[end]
+        dx, dy = bx - ax, by - ay
+        denom = math.hypot(dx, dy)
+        max_dist = -1.0
+        max_idx = -1
+        for i in range(start + 1, end):
+            px, py = coords[i]
+            if denom < 1e-12:
+                d = math.hypot(px - ax, py - ay)
+            else:
+                d = abs(dy * px - dx * py + bx * ay - by * ax) / denom
+            if d > max_dist:
+                max_dist = d
+                max_idx = i
+        if max_dist > epsilon and max_idx != -1:
+            keep[max_idx] = True
+            _rdp_slice(start, max_idx, keep)
+            _rdp_slice(max_idx, end, keep)
+
+    n = len(coords)
+    keep = [False] * n
+    keep[0] = True
+    keep[-1] = True
+    _rdp_slice(0, n - 1, keep)
+    return [coords[i] for i in range(n) if keep[i]]
+
+
 class RailwayTopologyStore:
     """Loads Punjab OSM tracks, stations, and crossings once at startup."""
 
@@ -202,6 +239,8 @@ class RailwayTopologyStore:
                                 "id": str(t.get("id", f"track-{idx}")),
                                 "name": t.get("name") or "Punjab Broad Gauge Rail",
                                 "coords": coords,
+                                "coords_med": simplify_coords_rdp(coords, 0.0008),
+                                "coords_low": simplify_coords_rdp(coords, 0.0022),
                                 "min_lat": min(lats),
                                 "max_lat": max(lats),
                                 "min_lon": min(lons),
@@ -359,6 +398,87 @@ class RailwayTopologyStore:
             "crossings": exact_city_crossings,
             "tracks": city_tracks[:180],
             "track_geometry_available": len(city_tracks) > 0,
+            "total_tracks": len(self.tracks),
+        }
+
+    def query_tracks(
+        self,
+        min_lat: Optional[float] = None,
+        min_lng: Optional[float] = None,
+        max_lat: Optional[float] = None,
+        max_lng: Optional[float] = None,
+        center_lat: Optional[float] = None,
+        center_lng: Optional[float] = None,
+        radius_km: float = 15.0,
+        expand_km: float = 0.0,
+        zoom: float = 12.0,
+    ) -> Dict[str, Any]:
+        """Filters preloaded railway tracks in-memory with optional expansion & zoom-based LOD."""
+        if zoom < 7.5:
+            coord_key = "coords_low"
+            lod = "low"
+        elif zoom < 9.0:
+            coord_key = "coords_med"
+            lod = "medium"
+        else:
+            coord_key = "coords"
+            lod = "full"
+
+        # Expand query window by km margin if requested (~111 km/deg lat, ~95 km/deg lon at 31N)
+        pad_lat = max(0.0, expand_km) / 111.0
+        pad_lon = max(0.0, expand_km) / 95.0
+
+        use_bbox = (
+            min_lat is not None
+            and min_lng is not None
+            and max_lat is not None
+            and max_lng is not None
+        )
+
+        if use_bbox:
+            q_min_lat = min(min_lat, max_lat) - pad_lat
+            q_max_lat = max(min_lat, max_lat) + pad_lat
+            q_min_lon = min(min_lng, max_lng) - pad_lon
+            q_max_lon = max(min_lng, max_lng) + pad_lon
+        elif center_lat is not None and center_lng is not None:
+            r_lat = max(1.0, radius_km) / 111.0 + pad_lat
+            r_lon = max(1.0, radius_km) / 95.0 + pad_lon
+            q_min_lat = center_lat - r_lat
+            q_max_lat = center_lat + r_lat
+            q_min_lon = center_lng - r_lon
+            q_max_lon = center_lng + r_lon
+        else:
+            q_min_lat, q_max_lat = 29.0, 33.0
+            q_min_lon, q_max_lon = 73.5, 77.5
+
+        matched = [
+            {
+                "id": t["id"],
+                "name": t["name"],
+                "coords": t[coord_key],
+            }
+            for t in self.tracks
+            if (
+                t["max_lat"] >= q_min_lat
+                and t["min_lat"] <= q_max_lat
+                and t["max_lon"] >= q_min_lon
+                and t["min_lon"] <= q_max_lon
+            )
+        ]
+
+        return {
+            "status": "ok",
+            "lod": lod,
+            "zoom": zoom,
+            "count": len(matched),
+            "total_tracks": len(self.tracks),
+            "bounds": {
+                "min_lat": round(q_min_lat, 5),
+                "min_lng": round(q_min_lon, 5),
+                "max_lat": round(q_max_lat, 5),
+                "max_lng": round(q_max_lon, 5),
+            },
+            "tracks": matched,
         }
 
 
@@ -1218,6 +1338,58 @@ async def proxy_tomtom_traffic_tile(
             status_code=status.HTTP_502_BAD_GATEWAY,
             content={"error_code": "TOMTOM_TRAFFIC_UNREACHABLE", "message": f"TomTom traffic load failure: {e}"},
         )
+
+
+@tracks_router.get("/tracks", summary="Progressive In-Memory Railway Track Segments by Bounding Box / Radius & Zoom LOD")
+async def get_progressive_tracks(
+    min_lat: Optional[float] = Query(None, description="Southwest latitude"),
+    min_lng: Optional[float] = Query(None, description="Southwest longitude"),
+    max_lat: Optional[float] = Query(None, description="Northeast latitude"),
+    max_lng: Optional[float] = Query(None, description="Northeast longitude"),
+    center_lat: Optional[float] = Query(None, description="Center latitude (if using radius mode)"),
+    center_lng: Optional[float] = Query(None, description="Center longitude (if using radius mode)"),
+    radius_km: float = Query(15.0, ge=1.0, le=500.0, description="Radius in km for radius mode"),
+    expand_km: float = Query(0.0, ge=0.0, le=100.0, description="Additional expansion buffer in km"),
+    zoom: float = Query(12.0, ge=1.0, le=22.0, description="Map zoom level for LOD simplification"),
+):
+    return topology_store.query_tracks(
+        min_lat=min_lat,
+        min_lng=min_lng,
+        max_lat=max_lat,
+        max_lng=max_lng,
+        center_lat=center_lat,
+        center_lng=center_lng,
+        radius_km=radius_km,
+        expand_km=expand_km,
+        zoom=zoom,
+    )
+
+
+@router.get("/tracks", summary="Admin Authenticated Progressive Railway Tracks")
+async def get_admin_progressive_tracks(
+    min_lat: Optional[float] = Query(None),
+    min_lng: Optional[float] = Query(None),
+    max_lat: Optional[float] = Query(None),
+    max_lng: Optional[float] = Query(None),
+    center_lat: Optional[float] = Query(None),
+    center_lng: Optional[float] = Query(None),
+    radius_km: float = Query(15.0, ge=1.0, le=500.0),
+    expand_km: float = Query(0.0, ge=0.0, le=100.0),
+    zoom: float = Query(12.0, ge=1.0, le=22.0),
+    authorization: Optional[str] = Header(None),
+):
+    verify_admin_token(authorization)
+    return topology_store.query_tracks(
+        min_lat=min_lat,
+        min_lng=min_lng,
+        max_lat=max_lat,
+        max_lng=max_lng,
+        center_lat=center_lat,
+        center_lng=center_lng,
+        radius_km=radius_km,
+        expand_km=expand_km,
+        zoom=zoom,
+    )
 
 
 @router.get("/punjab-network", summary="Full Punjab Unbroken Railway Tracks, Stations & Crossings")

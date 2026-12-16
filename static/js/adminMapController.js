@@ -95,6 +95,14 @@ export class AdminRailwayMapController {
     this.punjabNetwork = null;
     this.showFullPunjab = false;
     this.topology = null;
+    this.totalDatasetTracks = 1005;
+    this.loadedTrackIds = new Set();
+    this.loadedTrackFeatures = new Map(); // trackId -> { feature, lodRank }
+    this.loadedTrackCoverage = []; // Array of { minLat, minLng, maxLat, maxLng, lodRank }
+    this.fullStateTracksLodRank = -1;
+    this._trackFetchDebounceTimer = null;
+    this._isFetchingProgressiveTracks = false;
+    this._pendingTrackFetch = false;
     this.latestTrains = [];
     this.latestCrowd = [];
     this.latestCrossingsLive = new Map();
@@ -141,6 +149,7 @@ export class AdminRailwayMapController {
     }
     if (this.wsReconnectTimer) clearTimeout(this.wsReconnectTimer);
     if (this.pollFallbackTimer) clearInterval(this.pollFallbackTimer);
+    if (this._trackFetchDebounceTimer) clearTimeout(this._trackFetchDebounceTimer);
     if (this.animFrameId) cancelAnimationFrame(this.animFrameId);
     if (this.googleEngine) {
       this.googleEngine.destroy();
@@ -449,7 +458,11 @@ export class AdminRailwayMapController {
       if (this.topology) {
         this._renderCityExtras(this.topology);
       }
+      this._scheduleProgressiveTrackLoad(250);
     });
+
+    this.map.on('moveend', () => this._scheduleProgressiveTrackLoad(250));
+    this.map.on('zoomend', () => this._scheduleProgressiveTrackLoad(250));
 
     this.map.on('error', (e) => {
       const msg = String(e?.error?.message || '');
@@ -969,19 +982,14 @@ export class AdminRailwayMapController {
     const stSrc = this.map.getSource('punjab-stations');
     const crSrc = this.map.getSource('punjab-crossings');
 
-    const activeTracks = this.showFullPunjab && this.punjabNetwork
-      ? this.punjabNetwork.tracks || []
-      : this.topology?.tracks || [];
+    if (this.showFullPunjab && this.punjabNetwork && Array.isArray(this.punjabNetwork.tracks)) {
+      this._mergeProgressiveTracks(this.punjabNetwork.tracks, 2, true);
+    } else if (this.loadedTrackFeatures.size === 0 && Array.isArray(this.topology?.tracks)) {
+      this._mergeProgressiveTracks(this.topology.tracks, 2, false);
+    }
 
     if (trackSrc) {
-      const features = activeTracks.map((t) => ({
-        type: 'Feature',
-        properties: { id: t.id, name: t.name },
-        geometry: {
-          type: 'LineString',
-          coordinates: (t.coords || []).map(([lat, lon]) => [lon, lat]),
-        },
-      }));
+      const features = Array.from(this.loadedTrackFeatures.values(), (item) => item.feature);
       trackSrc.setData({ type: 'FeatureCollection', features });
     }
 
@@ -1037,8 +1045,11 @@ export class AdminRailwayMapController {
     const trkCount = document.getElementById('mapTrackCount');
     const stCount = document.getElementById('mapStationCount');
     const crCount = document.getElementById('mapCrossingCount');
+    const loadedTrackLen = this.loadedTrackFeatures.size || (this.topology?.tracks || []).length;
+    const totalTrackLen = this.topology?.total_tracks || this.totalDatasetTracks || loadedTrackLen;
+
     if (this.showFullPunjab && this.punjabNetwork) {
-      if (trkCount) trkCount.textContent = `${(this.punjabNetwork.tracks || []).length} Punjab Tracks`;
+      if (trkCount) trkCount.textContent = `${loadedTrackLen} Punjab Tracks`;
       if (stCount) stCount.textContent = `${(this.punjabNetwork.stations || []).length} Stations`;
       if (crCount) crCount.textContent = `${(this.punjabNetwork.crossings || []).length} Phataks`;
       return;
@@ -1047,21 +1058,207 @@ export class AdminRailwayMapController {
     const primaryStations = (this.topology?.stations || []).filter((s) => s.is_primary_city);
     const stLen = primaryStations.length > 0 ? primaryStations.length : Math.min(1, (this.topology?.stations || []).length);
     const crLen = (this.topology?.crossings || []).length;
-    const trkLen = (this.topology?.tracks || []).length;
-    if (trkCount) trkCount.textContent = `${trkLen} ${cityLabel} Tracks`;
+    if (trkCount) {
+      trkCount.textContent =
+        loadedTrackLen >= totalTrackLen
+          ? `${totalTrackLen} Punjab Tracks`
+          : `${loadedTrackLen} / ${totalTrackLen} Tracks`;
+    }
     if (stCount) stCount.textContent = `${stLen} Station${stLen === 1 ? '' : 's'}`;
     if (crCount) crCount.textContent = `${crLen} ${cityLabel} Phataks`;
+  }
+
+  _resetProgressiveTracks() {
+    this.loadedTrackIds.clear();
+    this.loadedTrackFeatures.clear();
+    this.loadedTrackCoverage = [];
+    this.fullStateTracksLodRank = -1;
+    if (this._trackFetchDebounceTimer) {
+      clearTimeout(this._trackFetchDebounceTimer);
+      this._trackFetchDebounceTimer = null;
+    }
+  }
+
+  _getLodRankForZoom(zoom) {
+    if (zoom >= 9.0) return 2; // full precision
+    if (zoom >= 7.5) return 1; // medium RDP LOD
+    return 0; // low RDP LOD for state-wide overview
+  }
+
+  _isBoundsCovered(minLat, minLng, maxLat, maxLng, neededLodRank) {
+    if (this.fullStateTracksLodRank >= neededLodRank) return true;
+    for (const box of this.loadedTrackCoverage) {
+      if (
+        box.lodRank >= neededLodRank &&
+        box.minLat <= minLat + 1e-4 &&
+        box.minLng <= minLng + 1e-4 &&
+        box.maxLat >= maxLat - 1e-4 &&
+        box.maxLng >= maxLng - 1e-4
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  _mergeProgressiveTracks(trackList, lodRank, flushToMap = true) {
+    if (!Array.isArray(trackList) || trackList.length === 0) return 0;
+    let changed = 0;
+
+    for (const t of trackList) {
+      const id = String(t.id ?? '');
+      if (!id) continue;
+      const existing = this.loadedTrackFeatures.get(id);
+      if (existing && existing.lodRank >= lodRank) {
+        continue;
+      }
+
+      const feature = {
+        type: 'Feature',
+        properties: { id, name: t.name || 'Punjab Broad Gauge Rail' },
+        geometry: {
+          type: 'LineString',
+          coordinates: (t.coords || []).map(([lat, lon]) => [lon, lat]),
+        },
+      };
+      this.loadedTrackIds.add(id);
+      this.loadedTrackFeatures.set(id, { feature, lodRank });
+      changed += 1;
+    }
+
+    if (flushToMap && changed > 0 && this.map) {
+      const trackSrc = this.map.getSource('railway-tracks');
+      if (trackSrc) {
+        trackSrc.setData({
+          type: 'FeatureCollection',
+          features: Array.from(this.loadedTrackFeatures.values(), (x) => x.feature),
+        });
+      }
+      this._updateScopeCountBadges();
+    }
+    return changed;
+  }
+
+  _scheduleProgressiveTrackLoad(delayMs = 250) {
+    if (!this.map || this.activeEngine === 'google') return;
+    if (this._trackFetchDebounceTimer) {
+      clearTimeout(this._trackFetchDebounceTimer);
+    }
+    this._trackFetchDebounceTimer = setTimeout(() => {
+      this._trackFetchDebounceTimer = null;
+      this._fetchProgressiveTracksForViewport();
+    }, delayMs);
+  }
+
+  async _fetchProgressiveTracksForViewport() {
+    if (!this.map || this.activeEngine === 'google') return;
+    if (this._isFetchingProgressiveTracks) {
+      this._pendingTrackFetch = true;
+      return;
+    }
+
+    const bounds = this.map.getBounds();
+    if (!bounds) return;
+
+    const zoom = Number(this.map.getZoom() || 12);
+    const lodRank = this._getLodRankForZoom(zoom);
+    const sw = bounds.getSouthWest();
+    const ne = bounds.getNorthEast();
+
+    // Expand visible viewport in +10 km snapped increments (~0.09 deg lat, ~0.105 deg lon at 31N)
+    const stepLat = 10.0 / 111.0;
+    const stepLon = 10.0 / 95.0;
+    let minLat = Math.floor(sw.lat / stepLat) * stepLat - stepLat;
+    let maxLat = Math.ceil(ne.lat / stepLat) * stepLat + stepLat;
+    let minLng = Math.floor(sw.lng / stepLon) * stepLon - stepLon;
+    let maxLng = Math.ceil(ne.lng / stepLon) * stepLon + stepLon;
+
+    // Clamp cleanly to Punjab bounding envelope so global zoom-outs load whole state once
+    const isStateWide =
+      zoom < 8.4 ||
+      (maxLat - minLat >= 1.9 && maxLng - minLng >= 2.0);
+    if (isStateWide) {
+      minLat = 29.2;
+      maxLat = 32.8;
+      minLng = 73.6;
+      maxLng = 77.2;
+    } else {
+      minLat = Math.max(29.0, Math.min(33.0, minLat));
+      maxLat = Math.max(29.0, Math.min(33.0, maxLat));
+      minLng = Math.max(73.5, Math.min(77.5, minLng));
+      maxLng = Math.max(73.5, Math.min(77.5, maxLng));
+    }
+
+    if (this._isBoundsCovered(minLat, minLng, maxLat, maxLng, lodRank)) {
+      return;
+    }
+
+    this._isFetchingProgressiveTracks = true;
+    try {
+      const url =
+        `/apis/tracks?min_lat=${minLat.toFixed(5)}&min_lng=${minLng.toFixed(5)}` +
+        `&max_lat=${maxLat.toFixed(5)}&max_lng=${maxLng.toFixed(5)}&zoom=${zoom.toFixed(2)}`;
+      const res = await this._fetchJson(url);
+      if (res && typeof res.total_tracks === 'number') {
+        this.totalDatasetTracks = res.total_tracks;
+      }
+
+      const respLodRank = res?.lod === 'full' ? 2 : res?.lod === 'medium' ? 1 : 0;
+      if (Array.isArray(res?.tracks)) {
+        this._mergeProgressiveTracks(res.tracks, respLodRank, true);
+      }
+
+      if (isStateWide) {
+        this.fullStateTracksLodRank = Math.max(this.fullStateTracksLodRank, respLodRank);
+      } else {
+        this.loadedTrackCoverage.push({
+          minLat,
+          minLng,
+          maxLat,
+          maxLng,
+          lodRank: respLodRank,
+        });
+        if (this.loadedTrackCoverage.length > 40) {
+          this.loadedTrackCoverage = this.loadedTrackCoverage.slice(-25);
+        }
+      }
+      this._updateScopeCountBadges();
+    } catch (err) {
+      console.warn('Progressive track load failed:', err);
+    } finally {
+      this._isFetchingProgressiveTracks = false;
+      if (this._pendingTrackFetch) {
+        this._pendingTrackFetch = false;
+        this._scheduleProgressiveTrackLoad(120);
+      }
+    }
   }
 
   async loadCityTopology(city) {
     this.selectedCity = city;
     this.showFullPunjab = false;
+    this._resetProgressiveTracks();
     this.stateManager.reset();
     this._clearTrainMarkers();
 
     try {
       const topo = await this._fetchJson(`/apis/admin/map/topology?city=${encodeURIComponent(city)}`);
       this.topology = topo;
+      if (typeof topo.total_tracks === 'number') {
+        this.totalDatasetTracks = topo.total_tracks;
+      }
+      if (Array.isArray(topo.tracks)) {
+        this._mergeProgressiveTracks(topo.tracks, 2, false);
+      }
+      if (topo.center) {
+        this.loadedTrackCoverage.push({
+          minLat: topo.center.latitude - 0.14,
+          minLng: topo.center.longitude - 0.16,
+          maxLat: topo.center.latitude + 0.14,
+          maxLng: topo.center.longitude + 0.16,
+          lodRank: 2,
+        });
+      }
 
       if (!topo.track_geometry_available) {
         this._showBanner('warn', 'Train route data unavailable for this city corridor.');
@@ -1984,6 +2181,10 @@ export class AdminRailwayMapController {
   async zoomFullPunjab() {
     this.showFullPunjab = true;
     await this._loadFullPunjabNetwork();
+    if (this.punjabNetwork?.tracks) {
+      this._mergeProgressiveTracks(this.punjabNetwork.tracks, 2, false);
+      this.fullStateTracksLodRank = 2;
+    }
     if (this.activeEngine === 'google' && this.googleEngine) {
       this.googleEngine.flyTo(31.1471, 75.3412, 7.4);
     } else if (this.map) {

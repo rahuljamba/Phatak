@@ -82,14 +82,15 @@ export class AdminRailwayMapController {
     this.mapboxConfigured = false;
     this.mapboxAlertMessage = null;
 
-    this.is3D = true;
-    this.mapStyle = 'voyager'; // 'mapbox-3d' | 'mapbox-streets' | 'mapbox-nav' | 'mapbox-satellite' | 'voyager' | 'main' | 'night' | 'google'
+    this.is3D = false;
+    this.mapStyle = 'mapbox-light'; // 'mapbox-light' | 'positron' | 'mapbox-3d' | 'mapbox-streets' | 'mapbox-nav' | 'mapbox-satellite' | 'voyager' | 'main' | 'night' | 'google'
     this.selectedCity = 'Dhariwal';
     this.pollIntervalSec = 2;
     this.isPaused = false;
     this.showTraffic = true;
     this.showLandmarks = true;
     this.showCrossings = true;
+    this.statusFilters = new Set(['OPEN', 'CLOSING_SOON', 'CLOSED', 'UNAVAILABLE']);
 
     this.punjabNetwork = null;
     this.showFullPunjab = false;
@@ -211,7 +212,7 @@ export class AdminRailwayMapController {
       this.googleMapsConfigured = Boolean(cfg.google_maps_configured && this.googleMapsApiKey);
       this.mapStyle =
         cfg.default_style ||
-        (this.mapboxConfigured ? 'mapbox-3d' : this.googleMapsConfigured ? 'google' : 'voyager');
+        (this.mapboxConfigured ? 'mapbox-light' : this.googleMapsConfigured ? 'google' : 'positron');
 
       const citySelect = document.getElementById('mapCitySelect');
       if (citySelect && Array.isArray(cfg.available_cities)) {
@@ -323,10 +324,10 @@ export class AdminRailwayMapController {
   _fallbackFromGoogleFailure(message, initMapLibreNow = true) {
     this._teardownGoogleEngine();
     this.googleAlertMessage = message;
-    this.mapStyle = 'voyager';
+    this.mapStyle = 'positron';
     this.activeEngine = 'maplibre';
     const styleSelect = document.getElementById('mapStyleSelect');
-    if (styleSelect) styleSelect.value = 'voyager';
+    if (styleSelect) styleSelect.value = 'positron';
     this._showBanner('warn', message);
     if (initMapLibreNow) {
       this._initMapLibre();
@@ -335,12 +336,12 @@ export class AdminRailwayMapController {
 
   _fallbackFromMapboxFailure(message, reloadStyleNow = true) {
     this.mapboxAlertMessage = message;
-    this.mapStyle = 'voyager';
+    this.mapStyle = 'positron';
     const styleSelect = document.getElementById('mapStyleSelect');
-    if (styleSelect) styleSelect.value = 'voyager';
+    if (styleSelect) styleSelect.value = 'positron';
     this._showBanner('warn', message);
     if (reloadStyleNow && this.map) {
-      this.setMapStyle('voyager');
+      this.setMapStyle('positron');
     }
   }
 
@@ -495,15 +496,17 @@ export class AdminRailwayMapController {
 
   _enableMapbox3DScene() {
     if (!this.map || !this.isUsingMapboxGl) return;
-    try {
-      this.map.setFog({
-        range: [0.8, 8],
-        color: '#dbeafe',
-        'horizon-blend': 0.14,
-        'high-color': '#3b82f6',
-        'space-color': '#0f172a',
-      });
-    } catch (_) {}
+    if (this.mapStyle !== 'mapbox-light') {
+      try {
+        this.map.setFog({
+          range: [0.8, 8],
+          color: '#dbeafe',
+          'horizon-blend': 0.14,
+          'high-color': '#3b82f6',
+          'space-color': '#0f172a',
+        });
+      } catch (_) {}
+    }
 
     if (this.mapStyle === 'mapbox-3d') {
       try {
@@ -513,7 +516,7 @@ export class AdminRailwayMapController {
       return;
     }
 
-    // Add 3D Extruded Buildings on classic Mapbox Streets / Nav / Satellite styles
+    // Add 3D Extruded Buildings on classic Mapbox Light / Streets / Nav / Satellite styles
     if (this.map.getSource('composite') && !this.map.getLayer('mapbox-3d-buildings')) {
       try {
         this.map.addLayer({
@@ -522,12 +525,12 @@ export class AdminRailwayMapController {
           'source-layer': 'building',
           filter: ['==', 'extrude', 'true'],
           type: 'fill-extrusion',
-          minzoom: 13,
+          minzoom: 13.5,
           paint: {
-            'fill-extrusion-color': this.mapStyle === 'mapbox-satellite' ? '#e2e8f0' : '#cbd5e1',
-            'fill-extrusion-height': ['interpolate', ['linear'], ['zoom'], 13, 0, 14.5, ['get', 'height']],
-            'fill-extrusion-base': ['interpolate', ['linear'], ['zoom'], 13, 0, 14.5, ['get', 'min_height']],
-            'fill-extrusion-opacity': 0.72,
+            'fill-extrusion-color': this.mapStyle === 'mapbox-light' ? '#e5e7eb' : this.mapStyle === 'mapbox-satellite' ? '#e2e8f0' : '#cbd5e1',
+            'fill-extrusion-height': ['interpolate', ['linear'], ['zoom'], 13.5, 0, 15, ['get', 'height']],
+            'fill-extrusion-base': ['interpolate', ['linear'], ['zoom'], 13.5, 0, 15, ['get', 'min_height']],
+            'fill-extrusion-opacity': this.mapStyle === 'mapbox-light' ? 0.55 : 0.72,
           },
         });
       } catch (_) {}
@@ -626,8 +629,9 @@ export class AdminRailwayMapController {
     ]);
   }
 
-  _buildMapStyle(styleName = 'voyager') {
+  _buildMapStyle(styleName = 'positron') {
     if (this.mapboxConfigured && this.mapboxAccessToken && typeof mapboxgl !== 'undefined') {
+      if (styleName === 'mapbox-light') return 'mapbox://styles/mapbox/light-v11';
       if (styleName === 'mapbox-3d') return 'mapbox://styles/mapbox/standard';
       if (styleName === 'mapbox-streets') return 'mapbox://styles/mapbox/streets-v12';
       if (styleName === 'mapbox-nav') return 'mapbox://styles/mapbox/navigation-day-v1';
@@ -642,6 +646,13 @@ export class AdminRailwayMapController {
     if (isMapbox) {
       baseTiles = [`/apis/admin/map/mapbox-tiles/${styleName}/{z}/{x}/{y}.png`];
       attribution = '© Mapbox • © OpenStreetMap • Live Traffic © TomTom';
+    } else if (styleName === 'positron') {
+      baseTiles = [
+        'https://a.basemaps.cartocdn.com/light_all/{z}/{x}/{y}@2x.png',
+        'https://b.basemaps.cartocdn.com/light_all/{z}/{x}/{y}@2x.png',
+        'https://c.basemaps.cartocdn.com/light_all/{z}/{x}/{y}@2x.png',
+      ];
+      attribution = '© OpenStreetMap • © CARTO Positron • Live Traffic © TomTom';
     } else if (styleName === 'voyager') {
       baseTiles = [
         'https://a.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}@2x.png',
@@ -1154,32 +1165,33 @@ export class AdminRailwayMapController {
           class="w-9 h-9 object-contain"
           style="filter: drop-shadow(0 3px 6px rgba(15, 23, 42, 0.55));"
         />
-        <span class="mt-0.5 px-1.5 py-0.5 rounded bg-sky-900/90 text-sky-100 font-bold text-[9px] shadow whitespace-nowrap border border-sky-400/50">
+        <span class="mt-0.5 px-2 py-0.5 rounded-md bg-white/95 text-sky-800 font-bold text-[9.5px] shadow-md whitespace-nowrap border border-sky-200">
           ${this._escapeHtml(s.code)} • ${this._escapeHtml(s.name.replace(/ Railway Station$/i, ''))}
         </span>
       `;
       el.addEventListener('click', (e) => {
         e.stopPropagation();
         const crowd = this.latestCrowd.find((c) => c.station_code === s.code);
-        const crowdHtml = crowd
-          ? `<div class="mt-1 px-2 py-0.5 rounded font-bold text-[10px]" style="background:${crowd.color_hex}25;color:${crowd.color_hex}">Crowd: ${this._escapeHtml(crowd.label)} ${crowd.score_percent != null ? `(${crowd.score_percent}%)` : ''}</div>`
-          : `<div class="mt-1 text-[10px] text-slate-500">Crowd: Checking station sensor...</div>`;
-        this._openPopup(
-          [s.longitude, s.latitude],
-          `
-            <div class="text-xs text-slate-900 space-y-1.5 max-w-[240px]">
-              <div class="flex items-center space-x-2">
-                <img src="/static/images/old_station.png" class="w-10 h-10 object-contain shrink-0" />
-                <div>
-                  <div class="font-extrabold text-sky-800 leading-tight">${this._escapeHtml(s.name)} (${this._escapeHtml(s.code)})</div>
-                  <div class="text-[10px] text-slate-600">${this._escapeHtml(s.city)} • ${s.platforms || 2} Platforms</div>
-                </div>
-              </div>
-              <div class="text-[10px] text-slate-500">${this._escapeHtml(s.railway_line || '')}</div>
-              ${crowdHtml}
-            </div>
-          `
-        );
+        const crowdText = crowd
+          ? `Crowd: ${crowd.label}${crowd.score_percent != null ? ` (${crowd.score_percent}%)` : ''}`
+          : 'Station sensor active';
+        const detailPayload = {
+          title: `${s.name} (${s.code})`,
+          image: '/static/images/old_station.png',
+          badgeText: 'RAILWAY STATION',
+          badgeBg: '#0284c7',
+          badgeFg: '#ffffff',
+          subtitle: `${s.city} • ${s.platforms || 2} Platforms`,
+          metaLine: s.railway_line || 'Northern Railway Corridor',
+          rows: [
+            { label: 'Station Code', value: s.code },
+            { label: 'Status', value: crowdText },
+            { label: 'Coordinates', value: `${Number(s.latitude).toFixed(5)}, ${Number(s.longitude).toFixed(5)}` },
+          ],
+          ctaText: 'FIT STATION IN MAP',
+          lngLat: [s.longitude, s.latitude],
+        };
+        this._openTargetPreviewPopup(detailPayload);
       });
       const marker = new this.glLib.Marker({ element: el, anchor: 'center' })
         .setLngLat([s.longitude, s.latitude])
@@ -1197,6 +1209,7 @@ export class AdminRailwayMapController {
         const el = document.createElement('div');
         el.className = 'cursor-pointer select-none flex flex-col items-center';
         el.innerHTML = this._buildCrossingPinHtml(c, live);
+        el.style.display = this.statusFilters.has(live?.status_key || 'OPEN') ? 'flex' : 'none';
         el.addEventListener('click', (e) => {
           e.stopPropagation();
           const currentLive = this.latestCrossingsLive.get(c.id) || live;
@@ -1276,10 +1289,10 @@ export class AdminRailwayMapController {
         />
 
         <!-- 3. Single-line Phatak Name + Dark Grey Dots Traffic & People Count -->
-        <span class="mt-0.5 px-1.5 py-0.5 rounded bg-amber-950/90 text-amber-200 font-bold text-[9px] shadow whitespace-nowrap border border-amber-500/50">
+        <span class="mt-0.5 px-2 py-0.5 rounded-md bg-white/95 text-slate-900 font-extrabold text-[9.5px] shadow-md whitespace-nowrap border border-slate-200">
           ${this._escapeHtml(label)}
         </span>
-        <div class="mt-0.5 px-1.5 py-0.5 rounded-full bg-slate-800/95 border border-slate-500/70 text-slate-200 text-[8.5px] font-bold flex items-center space-x-1 shadow whitespace-nowrap">
+        <div class="mt-0.5 px-2 py-0.5 rounded-full bg-white/95 border border-slate-200 text-slate-700 text-[8.5px] font-bold flex items-center space-x-1 shadow-sm whitespace-nowrap">
           <span class="inline-flex items-center space-x-0.5">${darkGreyDots}</span>
           <span>${peopleText} • ${trafficShort}</span>
         </div>
@@ -1289,37 +1302,33 @@ export class AdminRailwayMapController {
 
   _openCrossingPopup(c, live) {
     const label = c.short_name || c.official_lc_no || 'Phatak';
-    const statusText = live?.status_label || 'Open';
+    const sk = live?.status_key || 'OPEN';
+    const statusText = (live?.status_label || 'Open').toUpperCase();
     const statusColor = live?.color_hex || '#10B981';
     const trafficText = live?.traffic_label || 'Low Traffic';
     const peopleText = live?.people_count != null ? `${live.people_count} people nearby` : 'Unavailable';
-    const etaHtml = live?.nearest_train
-      ? `<div class="text-[10px] text-slate-700"><span class="font-semibold">Nearest Train:</span> ${this._escapeHtml(live.nearest_train)}${live.eta_minutes != null ? ` (~${live.eta_minutes} min)` : ''}</div>`
-      : '';
+    const etaValue = live?.nearest_train
+      ? `${live.nearest_train}${live.eta_minutes != null ? ` (~${live.eta_minutes} min)` : ''}`
+      : 'No approaching train';
 
-    this._openPopup(
-      [c.longitude, c.latitude],
-      `
-        <div class="text-xs text-slate-900 space-y-1.5 max-w-[245px]">
-          <div class="flex items-center space-x-2">
-            <img src="/static/images/phatak_gate.png" class="w-10 h-10 object-contain shrink-0" />
-            <div>
-              <div class="font-extrabold text-amber-800 leading-tight">${this._escapeHtml(c.local_name || label)}</div>
-              <div class="text-[10px] text-slate-600">${this._escapeHtml(c.official_lc_no || '')} • ${this._escapeHtml(c.city || '')}</div>
-            </div>
-          </div>
-          <div class="px-2 py-0.5 rounded font-extrabold text-[11px] inline-block" style="background:${statusColor}22;color:${statusColor}">
-            Gate Status: ${this._escapeHtml(statusText)}
-          </div>
-          <div class="text-[11px] flex items-center space-x-1.5">
-            <span class="w-2.5 h-2.5 rounded-full bg-slate-700 inline-block"></span>
-            <span><strong>Traffic:</strong> ${this._escapeHtml(trafficText)} (${this._escapeHtml(peopleText)})</span>
-          </div>
-          ${etaHtml}
-          <div class="text-[10px] text-slate-500">Gate Type: ${this._escapeHtml(c.status || 'Manned')}</div>
-        </div>
-      `
-    );
+    this._openTargetPreviewPopup({
+      title: c.local_name || label,
+      image: '/static/images/phatak_gate.png',
+      badgeText: statusText,
+      badgeBg: sk === 'CLOSING_SOON' ? '#f59e0b' : statusColor,
+      badgeFg: sk === 'CLOSING_SOON' ? '#0f172a' : '#ffffff',
+      subtitle: `${c.official_lc_no || 'Level Crossing'} • ${c.city || ''}`,
+      metaLine: `Road Traffic: ${trafficText} • ${peopleText}`,
+      rows: [
+        { label: 'Gate Status', value: live?.status_label || 'Open' },
+        { label: 'Traffic & Crowd', value: `${trafficText} (${peopleText})` },
+        { label: 'Nearest Train', value: etaValue },
+        { label: 'Gate Type', value: c.status || 'Manned Crossing' },
+        { label: 'Coordinates', value: `${Number(c.latitude).toFixed(5)}, ${Number(c.longitude).toFixed(5)}` },
+      ],
+      ctaText: 'FOCUS PHATAK ON MAP',
+      lngLat: [c.longitude, c.latitude],
+    });
   }
 
   _updateCrossingLiveMarkers(crossingsLive) {
@@ -1329,6 +1338,8 @@ export class AdminRailwayMapController {
       const entry = this.crossingMarkerMap.get(item.crossing_id);
       if (entry) {
         entry.el.innerHTML = this._buildCrossingPinHtml(entry.crossing, item);
+        const sk = item.status_key || 'OPEN';
+        entry.el.style.display = this.statusFilters.has(sk) ? 'flex' : 'none';
       }
     }
     this._renderCrossingTrafficDots(crossingsLive);
@@ -1337,10 +1348,14 @@ export class AdminRailwayMapController {
   _renderCrossingTrafficDots(crossingsLive) {
     if (!this.map) return;
 
+    const visibleItems = (crossingsLive || []).filter((item) =>
+      this.statusFilters.has(item.status_key || 'OPEN')
+    );
+
     // 1. Colored Open / Close Soon / Closed / Unavailable circle halos around each Phatak (NOT on Railway Stations!)
     const haloSrc = this.map.getSource('phatak-status-halos');
     if (haloSrc) {
-      const haloFeatures = (crossingsLive || []).map((item) => ({
+      const haloFeatures = visibleItems.map((item) => ({
         type: 'Feature',
         properties: {
           crossing_id: item.crossing_id,
@@ -1359,7 +1374,7 @@ export class AdminRailwayMapController {
     const src = this.map.getSource('crossing-traffic-dots');
     if (!src) return;
     const features = [];
-    for (const item of crossingsLive || []) {
+    for (const item of visibleItems) {
       const count = Math.max(0, Math.min(8, item.dot_count || 0));
       for (let i = 0; i < count; i++) {
         const angle = (i / Math.max(1, count)) * Math.PI * 2 + (i % 2) * 0.35;
@@ -1702,23 +1717,132 @@ export class AdminRailwayMapController {
 
   _openTrainPopup(tr, lngLat) {
     const pos = tr.trackLocation || tr.filteredLocation;
-    const html = `
-      <div class="text-xs text-slate-900 space-y-1.5 max-w-[245px]">
-        <div class="flex items-center space-x-2">
-          <img src="/static/images/indian_train.png" class="w-10 h-10 rounded-lg object-cover border border-red-500 shrink-0" />
-          <div>
-            <div class="font-extrabold text-red-700 leading-tight">#${this._escapeHtml(tr.trainNumber)} • ${this._escapeHtml(tr.trainName)}</div>
-            <div class="text-[10px] font-semibold text-slate-600">${this._escapeHtml(tr.routeStatus)}</div>
-          </div>
+    this._openTargetPreviewPopup({
+      title: `#${tr.trainNumber} • ${tr.trainName}`,
+      image: '/static/images/indian_train.png',
+      badgeText: `${Math.round(tr.speedKmh)} KM/H LIVE`,
+      badgeBg: '#dc2626',
+      badgeFg: '#ffffff',
+      subtitle: `${tr.routeStatus} • ${tr.directionLabel || ''}`,
+      metaLine: `Next: ${tr.nextStation || 'In transit'}`,
+      rows: [
+        { label: 'Nearest Station', value: tr.currentStation || '--' },
+        { label: 'Next Station', value: tr.nextStation || '--' },
+        { label: 'Speed & Direction', value: `${tr.speedKmh} km/h (${tr.directionLabel || ''})` },
+        { label: 'Kalman Accuracy', value: `Track snap ${tr.trackDistanceMeters ?? '--'}m` },
+        ...(pos ? [{ label: 'Coordinates', value: `${pos.latitude.toFixed(5)}, ${pos.longitude.toFixed(5)}` }] : []),
+      ],
+      ctaText: 'FOLLOW TRAIN ON MAP',
+      lngLat,
+    });
+  }
+
+  _openTargetPreviewPopup(detail) {
+    if (!this.map || !this.glLib) return;
+    this._pendingDetailPayload = detail;
+    const cardHtml = `
+      <div class="w-[225px] bg-white text-slate-900 font-sans">
+        <div class="px-3.5 pt-3.5 pb-2 pr-8">
+          <div class="font-extrabold text-[13px] text-slate-900 leading-snug">${this._escapeHtml(detail.title)}</div>
         </div>
-        <div class="text-[11px]"><span class="font-semibold">Speed / Dir:</span> ${tr.speedKmh} km/h • ${this._escapeHtml(tr.directionLabel)}</div>
-        <div class="text-[11px]"><span class="font-semibold">Nearest:</span> ${this._escapeHtml(tr.currentStation)}</div>
-        <div class="text-[11px]"><span class="font-semibold">Next:</span> ${this._escapeHtml(tr.nextStation)}</div>
-        <div class="text-[10px] text-slate-500">Kalman Snap: ${tr.trackDistanceMeters ?? '--'}m • Updated ${new Date(tr.lastUpdatedAt).toLocaleTimeString('en-IN')}</div>
-        ${pos ? `<div class="text-[10px] font-mono text-slate-500">${pos.latitude.toFixed(5)}, ${pos.longitude.toFixed(5)}</div>` : ''}
+        <div class="relative mx-3.5 mb-3 rounded-lg bg-slate-100 border border-slate-200/80 flex items-center justify-center h-24 overflow-visible">
+          <img src="${this._escapeHtml(detail.image)}" alt="${this._escapeHtml(detail.title)}" class="h-16 w-auto object-contain" />
+          <span
+            class="absolute -bottom-2.5 left-2 px-2.5 py-0.5 rounded text-[9px] font-extrabold tracking-wider uppercase shadow-sm"
+            style="background:${detail.badgeBg};color:${detail.badgeFg};"
+          >${this._escapeHtml(detail.badgeText)}</span>
+        </div>
+        <div class="px-3.5 pt-1 pb-3 space-y-1">
+          <div class="text-[10.5px] font-medium text-slate-500">${this._escapeHtml(detail.metaLine || detail.subtitle || '')}</div>
+          <button
+            type="button"
+            onclick="window.adminMapCtrl?.openCurrentDetailPanel()"
+            class="text-[10.5px] font-bold text-emerald-700 hover:text-emerald-800 hover:underline pt-0.5 block"
+          >
+            Click for more info &rarr;
+          </button>
+        </div>
       </div>
     `;
-    this._openPopup(lngLat, html);
+    this._openPopup(detail.lngLat, cardHtml);
+  }
+
+  openCurrentDetailPanel() {
+    if (this._pendingDetailPayload) {
+      this.openDetailPanel(this._pendingDetailPayload);
+    }
+  }
+
+  openDetailPanel(detail) {
+    const panel = document.getElementById('mapDetailPanel');
+    const titleEl = document.getElementById('mapDetailTitle');
+    const bodyEl = document.getElementById('mapDetailBody');
+    if (!panel || !titleEl || !bodyEl) return;
+
+    titleEl.textContent = detail.title || 'Details';
+    bodyEl.innerHTML = `
+      <div class="relative rounded-lg bg-slate-100 border border-slate-200/80 flex items-center justify-center h-36 mb-4">
+        <img src="${this._escapeHtml(detail.image)}" alt="${this._escapeHtml(detail.title)}" class="h-24 w-auto object-contain" />
+        <span
+          class="absolute -bottom-3 left-3 px-3 py-1 rounded text-[10px] font-extrabold tracking-wider uppercase shadow"
+          style="background:${detail.badgeBg};color:${detail.badgeFg};"
+        >${this._escapeHtml(detail.badgeText)}</span>
+      </div>
+      <div class="pt-1 font-bold text-slate-900 text-xs">${this._escapeHtml(detail.subtitle || '')}</div>
+      <div class="space-y-2.5 pt-1 border-t border-slate-100">
+        ${(detail.rows || [])
+          .map(
+            (row) => `
+            <div class="flex items-start justify-between gap-2 text-xs">
+              <span class="text-slate-500 font-medium shrink-0">${this._escapeHtml(row.label)}</span>
+              <span class="text-slate-800 font-semibold text-right">${this._escapeHtml(row.value)}</span>
+            </div>
+          `
+          )
+          .join('')}
+      </div>
+      <button
+        type="button"
+        id="detailPanelFlyBtn"
+        class="mt-3 px-4 py-2 rounded border border-emerald-500 text-emerald-700 hover:bg-emerald-50 text-[11px] font-extrabold uppercase tracking-wider transition-colors"
+      >
+        ${this._escapeHtml(detail.ctaText || 'CENTER ON MAP')}
+      </button>
+    `;
+    panel.classList.remove('hidden');
+
+    const flyBtn = document.getElementById('detailPanelFlyBtn');
+    if (flyBtn && detail.lngLat) {
+      flyBtn.addEventListener('click', () => {
+        if (this.activeEngine === 'google' && this.googleEngine) {
+          this.googleEngine.flyTo(detail.lngLat[1], detail.lngLat[0], 15.2);
+        } else if (this.map) {
+          this.map.flyTo({
+            center: detail.lngLat,
+            zoom: 15.2,
+            pitch: this.is3D ? 48 : 0,
+            duration: 750,
+          });
+        }
+      });
+    }
+  }
+
+  closeDetailPanel() {
+    document.getElementById('mapDetailPanel')?.classList.add('hidden');
+  }
+
+  toggleTopDropdown(panelId) {
+    const ids = ['mapJumpMenuPanel', 'mapFilterMenuPanel'];
+    for (const id of ids) {
+      const el = document.getElementById(id);
+      if (!el) continue;
+      if (id === panelId) {
+        el.classList.toggle('hidden');
+      } else {
+        el.classList.add('hidden');
+      }
+    }
   }
 
   _openPopup(lngLat, html) {
@@ -1726,7 +1850,7 @@ export class AdminRailwayMapController {
     if (this.activePopup) {
       this.activePopup.remove();
     }
-    this.activePopup = new this.glLib.Popup({ offset: 14, closeButton: true })
+    this.activePopup = new this.glLib.Popup({ offset: 14, closeButton: true, maxWidth: '260px' })
       .setLngLat(lngLat)
       .setHTML(html)
       .addTo(this.map);
@@ -1824,8 +1948,8 @@ export class AdminRailwayMapController {
     if (btn) {
       btn.textContent = this.is3D ? '3D' : '2D';
       btn.className = this.is3D
-        ? 'w-9 h-9 rounded-xl bg-blue-600/95 hover:bg-blue-500 border border-blue-400/50 text-white text-xs font-extrabold shadow-lg'
-        : 'w-9 h-9 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-extrabold shadow-lg';
+        ? 'px-2.5 h-8 rounded-lg bg-blue-600 hover:bg-blue-500 border border-blue-500 text-white text-[11px] font-extrabold shadow-sm'
+        : 'px-2.5 h-8 rounded-lg bg-white hover:bg-slate-50 border border-slate-200/90 text-slate-800 text-[11px] font-extrabold shadow-sm';
     }
     if (this.map && this.activeEngine !== 'google') {
       this.map.easeTo({
@@ -1906,7 +2030,7 @@ export class AdminRailwayMapController {
     if (styleName.startsWith('mapbox-')) {
       if (!this.mapboxConfigured) {
         this._fallbackFromMapboxFailure(
-          'MAPBOX_ACCESS_TOKEN not configured on server. Add MAPBOX_ACCESS_TOKEN in Phatak Env, or using Crisp Street + TomTom Traffic.',
+          'MAPBOX_ACCESS_TOKEN not configured on server. Add MAPBOX_ACCESS_TOKEN in Phatak Env, or using Target Light.',
           false
         );
         if (this.activeEngine === 'google' || !this.map) {
@@ -1916,13 +2040,13 @@ export class AdminRailwayMapController {
       }
       this.mapboxAlertMessage = null;
       this.mapStyle = styleName;
-    } else if (styleName === 'night' || styleName === 'main' || styleName === 'voyager') {
+    } else if (styleName === 'night' || styleName === 'main' || styleName === 'voyager' || styleName === 'positron') {
       this.mapStyle = styleName;
-      if (styleName === 'voyager' && this.mapboxAlertMessage === null) {
+      if ((styleName === 'voyager' || styleName === 'positron') && this.mapboxAlertMessage === null) {
         this._clearWarningBannerIfNoErrors();
       }
     } else {
-      this.mapStyle = 'voyager';
+      this.mapStyle = 'positron';
     }
 
     const wantMapboxGl =
@@ -2015,6 +2139,33 @@ export class AdminRailwayMapController {
       }
     });
 
+    document.querySelectorAll('[data-status-filter]').forEach((cb) => {
+      cb.addEventListener('change', (e) => {
+        const key = e.target.getAttribute('data-status-filter');
+        if (!key) return;
+        if (e.target.checked) {
+          this.statusFilters.add(key);
+        } else {
+          this.statusFilters.delete(key);
+        }
+        for (const entry of this.crossingMarkerMap.values()) {
+          const live = this.latestCrossingsLive.get(entry.crossing.id);
+          const sk = live?.status_key || 'OPEN';
+          entry.el.style.display = this.statusFilters.has(sk) ? 'flex' : 'none';
+        }
+        this._renderCrossingTrafficDots(Array.from(this.latestCrossingsLive.values()));
+      });
+    });
+
+    document.addEventListener('click', (e) => {
+      if (!e.target.closest('#mapJumpMenuBtn') && !e.target.closest('#mapJumpMenuPanel')) {
+        document.getElementById('mapJumpMenuPanel')?.classList.add('hidden');
+      }
+      if (!e.target.closest('#mapFilterMenuBtn') && !e.target.closest('#mapFilterMenuPanel')) {
+        document.getElementById('mapFilterMenuPanel')?.classList.add('hidden');
+      }
+    });
+
     document.getElementById('mapToggleLandmarks')?.addEventListener('change', (e) => {
       this.showLandmarks = e.target.checked;
       if (this.activeEngine === 'google' && this.googleEngine) {
@@ -2035,13 +2186,13 @@ export class AdminRailwayMapController {
     if (el) {
       if (status === 'ok') {
         el.textContent = 'TomTom Traffic: Active';
-        el.className = 'px-2 py-1 rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-[11px] font-bold';
+        el.className = 'px-2.5 py-1.5 rounded-lg bg-white/95 text-emerald-700 border border-emerald-200 shadow-sm text-[11px] font-bold';
       } else if (status === 'missing_key') {
         el.textContent = 'TomTom Key Missing';
-        el.className = 'px-2 py-1 rounded-lg bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[11px] font-bold';
+        el.className = 'px-2.5 py-1.5 rounded-lg bg-white/95 text-amber-700 border border-amber-200 shadow-sm text-[11px] font-bold';
       } else {
         el.textContent = 'TomTom Traffic Error';
-        el.className = 'px-2 py-1 rounded-lg bg-rose-500/15 text-rose-300 border border-rose-500/30 text-[11px] font-bold';
+        el.className = 'px-2.5 py-1.5 rounded-lg bg-white/95 text-rose-700 border border-rose-200 shadow-sm text-[11px] font-bold';
       }
     }
     if (status !== 'ok' && message) {
@@ -2059,9 +2210,9 @@ export class AdminRailwayMapController {
     if (!pill) return;
     const color =
       state === 'live'
-        ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-        : 'bg-amber-500/15 text-amber-300 border-amber-500/30';
-    pill.className = `inline-flex items-center space-x-1.5 px-2 py-1 rounded-lg border text-[11px] font-bold ${color}`;
+        ? 'bg-white/95 text-emerald-700 border-emerald-200 shadow-sm'
+        : 'bg-white/95 text-amber-700 border-amber-200 shadow-sm';
+    pill.className = `inline-flex items-center space-x-1.5 px-2.5 py-1.5 rounded-lg border text-[11px] font-bold ${color}`;
     pill.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-current ${state === 'live' ? 'animate-pulse' : ''}"></span><span>${this._escapeHtml(text)}</span>`;
   }
 
@@ -2071,8 +2222,8 @@ export class AdminRailwayMapController {
     banner.classList.remove('hidden');
     banner.className =
       level === 'error'
-        ? 'px-4 py-2 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-200 text-xs font-semibold'
-        : 'px-4 py-2 rounded-xl bg-amber-500/15 border border-amber-500/30 text-amber-200 text-xs font-semibold';
+        ? 'px-4 py-2 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold shadow-md'
+        : 'px-4 py-2 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-semibold shadow-md';
     banner.innerHTML = `<span>⚠️ ${this._escapeHtml(message)}</span>`;
   }
 

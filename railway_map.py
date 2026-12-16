@@ -45,6 +45,7 @@ TOMTOM_TRAFFIC_TILE_BASE = "https://api.tomtom.com/traffic/map/4/tile/flow/relat
 TOMTOM_NEARBY_BASE = "https://api.tomtom.com/search/2/nearbySearch/.json"
 MAPBOX_STYLES_TILE_BASE = "https://api.mapbox.com/styles/v1/mapbox"
 MAPBOX_TILE_STYLES = {
+    "mapbox-light": "light-v11",
     "mapbox-3d": "streets-v12",
     "mapbox-streets": "streets-v12",
     "mapbox-nav": "navigation-day-v1",
@@ -892,7 +893,7 @@ async def get_map_config(authorization: Optional[str] = Header(None)):
     verify_admin_token(authorization)
     mb_token = os.environ.get("MAPBOX_ACCESS_TOKEN", MAPBOX_ACCESS_TOKEN).strip()
     gmaps_key = os.environ.get("GOOGLE_MAPS_API_KEY", GOOGLE_MAPS_API_KEY).strip()
-    default_style = "mapbox-3d" if mb_token else ("google" if gmaps_key else "voyager")
+    default_style = "mapbox-light" if mb_token else ("google" if gmaps_key else "positron")
     return {
         "status": "ok",
         "tomtom_configured": bool(TOMTOM_API_KEY),

@@ -694,8 +694,8 @@
             <span id="tomtomKeyStatusBadge" class="px-2.5 py-1.5 rounded-lg bg-white/95 text-slate-700 border border-slate-200/90 shadow-sm text-[11px] font-bold">
               TomTom: Checking...
             </span>
-            <span id="mapStreamStatusPill" class="inline-flex items-center space-x-1.5 px-2.5 py-1.5 rounded-lg bg-white/95 text-slate-700 border border-slate-200/90 shadow-sm text-[11px] font-bold">
-              <span>Connecting...</span>
+            <span id="mapStreamStatusPill" title="Live telemetry stream for train GPS, phatak status, and traffic dots" class="inline-flex items-center space-x-1.5 px-2.5 py-1.5 rounded-lg bg-white/95 text-slate-700 border border-slate-200/90 shadow-sm text-[11px] font-bold">
+              <span>Connecting Live...</span>
             </span>
             <span id="mapTrackCount" class="px-2.5 py-1.5 rounded-lg bg-white/95 text-slate-700 border border-slate-200/90 shadow-sm text-[11px] font-mono">1005 Tracks</span>
             <span id="mapStationCount" class="px-2.5 py-1.5 rounded-lg bg-white/95 text-slate-700 border border-slate-200/90 shadow-sm text-[11px] font-mono">339 Stations</span>
@@ -1281,7 +1281,7 @@
 
   <!-- ES Module Bootstrap for Reusable Kalman + Track Snapping Map Controller -->
   <script type="module">
-    import { AdminRailwayMapController } from '/static/js/adminMapController.js?v=20261216_04';
+    import { AdminRailwayMapController } from '/static/js/adminMapController.js?v=20261216_05';
 
     window.initAdminRailwayMap = async function initAdminRailwayMap() {
       if (!window.adminMapCtrl) {

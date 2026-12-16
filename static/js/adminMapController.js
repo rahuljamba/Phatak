@@ -100,7 +100,10 @@ export class AdminRailwayMapController {
     this.loadedTrackFeatures = new Map(); // trackId -> { feature, lodRank }
     this.loadedTrackCoverage = []; // Array of { minLat, minLng, maxLat, maxLng, lodRank }
     this.fullStateTracksLodRank = -1;
+    this._warmTrackCache = null; // Background off-map cache of Punjab LOD tracks for instant 0ms zoom-out
+    this._warmCachePromise = null;
     this._trackFetchDebounceTimer = null;
+    this._wsConnectTimeout = null;
     this._isFetchingProgressiveTracks = false;
     this._pendingTrackFetch = false;
     this.latestTrains = [];
@@ -148,6 +151,7 @@ export class AdminRailwayMapController {
       this.ws = null;
     }
     if (this.wsReconnectTimer) clearTimeout(this.wsReconnectTimer);
+    if (this._wsConnectTimeout) clearTimeout(this._wsConnectTimeout);
     if (this.pollFallbackTimer) clearInterval(this.pollFallbackTimer);
     if (this._trackFetchDebounceTimer) clearTimeout(this._trackFetchDebounceTimer);
     if (this.animFrameId) cancelAnimationFrame(this.animFrameId);
@@ -738,7 +742,7 @@ export class AdminRailwayMapController {
     if (!this.map.getSource('railway-tracks')) {
       this.map.addSource('railway-tracks', {
         type: 'geojson',
-        tolerance: 0,
+        tolerance: 0.35,
         data: { type: 'FeatureCollection', features: [] },
       });
       this.map.addLayer({
@@ -1163,10 +1167,6 @@ export class AdminRailwayMapController {
 
   async _fetchProgressiveTracksForViewport() {
     if (!this.map || this.activeEngine === 'google') return;
-    if (this._isFetchingProgressiveTracks) {
-      this._pendingTrackFetch = true;
-      return;
-    }
 
     const bounds = this.map.getBounds();
     if (!bounds) return;
@@ -1201,6 +1201,32 @@ export class AdminRailwayMapController {
     }
 
     if (this._isBoundsCovered(minLat, minLng, maxLat, maxLng, lodRank)) {
+      return;
+    }
+
+    // Fast path (< 3 ms): if background off-map cache is warmed in RAM, merge matching tracks immediately
+    if (this._warmTrackCache) {
+      const matched = this._warmTrackCache.filter(
+        (t) =>
+          t.maxLat >= minLat &&
+          t.minLat <= maxLat &&
+          t.maxLng >= minLng &&
+          t.minLng <= maxLng
+      );
+      if (matched.length > 0) {
+        this._mergeProgressiveTracks(matched, lodRank, true);
+        if (isStateWide) {
+          this.fullStateTracksLodRank = Math.max(this.fullStateTracksLodRank, lodRank);
+        } else {
+          this.loadedTrackCoverage.push({ minLat, minLng, maxLat, maxLng, lodRank });
+        }
+        this._updateScopeCountBadges();
+        return;
+      }
+    }
+
+    if (this._isFetchingProgressiveTracks) {
+      this._pendingTrackFetch = true;
       return;
     }
 
@@ -1240,9 +1266,35 @@ export class AdminRailwayMapController {
       this._isFetchingProgressiveTracks = false;
       if (this._pendingTrackFetch) {
         this._pendingTrackFetch = false;
-        this._scheduleProgressiveTrackLoad(120);
+        this._scheduleProgressiveTrackLoad(80, false);
       }
     }
+  }
+
+  _warmRegionalTrackCache() {
+    if (this._warmTrackCache || this._warmCachePromise) return;
+    setTimeout(async () => {
+      if (this._warmTrackCache || this._warmCachePromise) return;
+      this._warmCachePromise = this._fetchJson('/apis/tracks?min_lat=29.2&min_lng=73.6&max_lat=32.8&max_lng=77.2&zoom=12.0')
+        .then((res) => {
+          if (Array.isArray(res?.tracks)) {
+            this._warmTrackCache = res.tracks.map((t) => {
+              let minLat = 90, maxLat = -90, minLng = 180, maxLng = -180;
+              for (const [lat, lon] of t.coords || []) {
+                if (lat < minLat) minLat = lat;
+                if (lat > maxLat) maxLat = lat;
+                if (lon < minLng) minLng = lon;
+                if (lon > maxLng) maxLng = lon;
+              }
+              return { ...t, minLat, maxLat, minLng, maxLng };
+            });
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          this._warmCachePromise = null;
+        });
+    }, 350);
   }
 
   async loadCityTopology(city) {
@@ -1287,6 +1339,7 @@ export class AdminRailwayMapController {
       }
 
       this._populateQuickSelectors(topo);
+      this._warmRegionalTrackCache();
     } catch (err) {
       console.error('Failed loading topology:', err);
       this._showBanner('error', `Failed to load railway topology for ${city}.`);
@@ -1316,7 +1369,7 @@ export class AdminRailwayMapController {
         zoom: 14.2,
         pitch: this.is3D ? 48 : 0,
         bearing: this.is3D ? -14 : 0,
-        duration: 950,
+        duration: 420,
         essential: true,
       });
       return;
@@ -1335,7 +1388,7 @@ export class AdminRailwayMapController {
       maxZoom: allCrossings.length <= 3 ? 14.2 : 14.5,
       pitch: this.is3D ? 48 : 0,
       bearing: this.is3D ? -14 : 0,
-      duration: 950,
+      duration: 420,
       essential: true,
     });
   }
@@ -1714,13 +1767,29 @@ export class AdminRailwayMapController {
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${proto}//${window.location.host}/ws/admin/map?token=${encodeURIComponent(token)}&city=${encodeURIComponent(this.selectedCity)}&interval=${this.pollIntervalSec}`;
 
-    this._setConnectionPill('connecting', 'Connecting...');
+    this._setConnectionPill('connecting', 'Connecting Live...');
+
+    // Immediate snapshot + 3s handshake guard so UI switches cleanly to Live Polling if WS proxy stalls
+    this._fetchJson(`/apis/admin/map/live?city=${encodeURIComponent(this.selectedCity)}`)
+      .then((snap) => this._handleTelemetryPayload(snap))
+      .catch(() => {});
 
     try {
       const ws = new WebSocket(wsUrl);
       this.ws = ws;
+      if (this._wsConnectTimeout) clearTimeout(this._wsConnectTimeout);
+      this._wsConnectTimeout = setTimeout(() => {
+        if (this.ws === ws && ws.readyState === WebSocket.CONNECTING) {
+          this._setConnectionPill('polling', 'Live Polling');
+          this._startPollingFallback();
+        }
+      }, 3000);
 
       ws.onopen = () => {
+        if (this._wsConnectTimeout) {
+          clearTimeout(this._wsConnectTimeout);
+          this._wsConnectTimeout = null;
+        }
         this._setConnectionPill('live', 'Live Stream');
         if (this.pollFallbackTimer) {
           clearInterval(this.pollFallbackTimer);

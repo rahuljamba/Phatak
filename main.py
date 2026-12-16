@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional, Set
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -34,7 +35,8 @@ app = FastAPI(
     redoc_url="/redoc",
 )
 
-# Enable CORS for frontend and external integrations
+# Enable CORS and GZip compression for fast JSON telemetry & track payloads
+app.add_middleware(GZipMiddleware, minimum_size=500)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
